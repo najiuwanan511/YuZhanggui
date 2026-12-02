@@ -217,8 +217,17 @@ public class WebSocketServiceImpl implements WebSocketService {
             }
             log.info("accessToken获取成功: accountId={}, token长度={}", accountId, accessToken.length());
             
-            // 调用通用连接方法
-            return connectWebSocket(accountId, cookieStr, deviceId, accessToken, unb);
+            // Token recovery may have persisted a new x5sec Cookie. Never connect with the old snapshot.
+            String currentCookie = accountService.getCookieByAccountId(accountId);
+            if (currentCookie == null || currentCookie.isBlank()) {
+                throw new com.yuzhanggui.exception.CookieNotFoundException("获取Token后未找到有效Cookie");
+            }
+            String currentUnb = XianyuSignUtils.parseCookies(currentCookie).get("unb");
+            if (!java.util.Objects.equals(unb, currentUnb)) {
+                log.warn("Token获取期间凭证所属账号发生变化，终止本次连接: accountId={}", accountId);
+                return false;
+            }
+            return connectWebSocket(accountId, currentCookie, deviceId, accessToken, unb);
 
         } catch (com.yuzhanggui.exception.CaptchaRequiredException e) {
             log.warn("启动WebSocket需要滑块验证: accountId={}, url={}", accountId, e.getCaptchaUrl());
@@ -299,7 +308,7 @@ public class WebSocketServiceImpl implements WebSocketService {
     /**
      * 通用WebSocket连接方法
      */
-    private boolean connectWebSocket(Long accountId, String cookieStr, String deviceId, String accessToken, String unb) throws Exception {
+    boolean connectWebSocket(Long accountId, String cookieStr, String deviceId, String accessToken, String unb) throws Exception {
         try {
             // 构建WebSocket请求头（参考Python的WEBSOCKET_HEADERS配置）
             Map<String, String> headers = new HashMap<>();

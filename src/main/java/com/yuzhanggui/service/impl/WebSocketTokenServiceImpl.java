@@ -61,6 +61,9 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
     @Autowired
     private CookieRefreshService cookieRefreshService;
 
+    @Autowired(required = false)
+    private com.yuzhanggui.captcha.CaptchaAttemptDiagnostics captchaDiagnostics;
+
     @Autowired
     private AccountService accountService;
 
@@ -390,7 +393,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                             // 验证成功后回写 x5sec，并在同一账号锁内重新取 Token；
                             // 再次失败则进入人工等待，避免验证失败时形成请求风暴。
                             if (retryCount == 0 && cookieRefreshService.completeCaptcha(accountId, captchaUrl)) {
-                                log.info("【账号{}】浏览器安全验证已完成，清除旧 Token 后重试", accountId);
+                                log.info("【账号{}】浏览器已回收验证凭证，重新请求 Token 确认平台结果", accountId);
                                 clearCaptchaWait(accountId);
                                 clearToken(accountId);
                                 return getAccessTokenWithRetry(accountId, retryCount + 1);
@@ -926,6 +929,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
     private void rememberCaptchaRequirement(Long accountId, String captchaUrl, String reason) {
         String storedUrl = normalizeCaptchaUrl(captchaUrl);
         String previous = pendingCaptchaAccounts.putIfAbsent(accountId, storedUrl);
+        if (previous == null && captchaDiagnostics != null) captchaDiagnostics.required(accountId);
         if (previous != null && !storedUrl.isBlank()) {
             pendingCaptchaAccounts.put(accountId, storedUrl);
         }

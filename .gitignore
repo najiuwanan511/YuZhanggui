@@ -55,3 +55,5 @@ vue-code/node_modules/
 /.qoder/
 /.arts/
 /runtime/
+/data/captcha-evidence/
+/data/browser-profiles/

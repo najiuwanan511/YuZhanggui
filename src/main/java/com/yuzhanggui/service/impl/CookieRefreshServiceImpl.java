@@ -8,6 +8,9 @@ import com.microsoft.playwright.options.Cookie;
 import com.microsoft.playwright.options.WaitUntilState;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yuzhanggui.config.PlaywrightManager;
+import com.yuzhanggui.captcha.CaptchaAttemptDiagnostics;
+import static com.yuzhanggui.captcha.CaptchaAttemptDiagnostics.Outcome.*;
+import static com.yuzhanggui.captcha.CaptchaAttemptDiagnostics.Stage.*;
 import com.yuzhanggui.constants.OperationConstants;
 import com.yuzhanggui.entity.XianyuAccount;
 import com.yuzhanggui.entity.XianyuCookie;
@@ -28,7 +31,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.ReentrantLock;
+import java.net.URI;
 
 /**
  * Cookie刷新服务实现
@@ -63,6 +66,9 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
 
     @Autowired
     private PlaywrightManager playwrightManager;
+
+    @Autowired
+    private CaptchaAttemptDiagnostics captchaDiagnostics;
 
     @Autowired(required = false)
     private com.yuzhanggui.service.EmailNotifyService emailNotifyService;
@@ -101,7 +107,8 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
     private String captchaRemoteUrl = "";
 
     private final Map<Long, Long> lastBrowserRefreshTime = new ConcurrentHashMap<>();
-    private final Map<Long, ReentrantLock> captchaLocks = new ConcurrentHashMap<>();
+    // Atomic membership avoids removing a lock while another thread is using it.
+    private final Set<Long> captchaAccountsInProgress = ConcurrentHashMap.newKeySet();
     private volatile Semaphore captchaSlots = new Semaphore(1);
 
     public CookieRefreshServiceImpl() {
@@ -229,6 +236,7 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                     responseBody.contains("FAIL_SYS_USER_VALIDATE"));
 
                 if (isRiskControl) {
+                    if (captchaDiagnostics != null) captchaDiagnostics.required(accountId);
                     log.error("【账号{}】❌ hasLogin触发风控（响应内容已隐藏）", accountId);
                     log.error("【账号{}】系统目前无法自动解决，请进入闲鱼网页版-点击消息-过滑块-复制最新的Cookie", accountId);
                     
@@ -442,104 +450,142 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
 
     @Override
     public boolean completeCaptcha(Long accountId, String verificationUrl) {
-        if (!captchaBrowserEnabled || (captchaBrowserHeadless && !captchaRemoteEnabled)
-                || accountId == null || verificationUrl == null
-                || verificationUrl.isBlank()) {
-            if (captchaBrowserHeadless && !captchaRemoteEnabled && accountId != null) {
-                log.info("【账号{}】当前为无头浏览器，跳过人工滑块并保留验证状态", accountId);
+        try (CaptchaAttemptDiagnostics.Attempt attempt = captchaDiagnostics.start(accountId)) {
+            if (accountId == null || accountId <= 0 || !isTrustedCaptchaUrl(verificationUrl)) {
+                return attempt.result(INVALID_REQUEST);
             }
-            return false;
-        }
-
-        if (captchaRemoteEnabled) {
-            log.warn("【账号{}】远程验证浏览器已打开，请访问 {} 完成滑块；验证 Cookie 将留在该账号独立 Context",
-                    accountId, captchaRemoteUrl == null || captchaRemoteUrl.isBlank()
-                            ? "飞牛主机的 7900 端口 (/vnc.html?autoconnect=true&resize=scale)" : captchaRemoteUrl);
-        }
-
-        ReentrantLock accountLock = captchaLocks.computeIfAbsent(accountId, ignored -> new ReentrantLock());
-        if (!accountLock.tryLock()) {
-            log.info("【账号{}】已有安全验证任务运行，跳过重复验证", accountId);
-            return false;
-        }
-
-        boolean slotAcquired = false;
-        try {
-            slotAcquired = captchaSlots.tryAcquire(1, TimeUnit.SECONDS);
-            if (!slotAcquired) {
-                log.info("【账号{}】安全验证浏览器达到并发上限，等待下次重试", accountId);
-                return false;
+            if (!captchaBrowserEnabled) return attempt.result(DISABLED);
+            boolean captureOnly = captchaBrowserHeadless && !captchaRemoteEnabled;
+            if (captureOnly && !attempt.canCapture()) {
+                return attempt.result(HEADLESS_WITHOUT_REMOTE);
             }
+            if (!captchaAccountsInProgress.add(accountId)) return attempt.result(ACCOUNT_BUSY);
 
-            XianyuCookie cookie = cookieMapper.selectOne(
-                    new LambdaQueryWrapper<XianyuCookie>()
-                            .eq(XianyuCookie::getXianyuAccountId, accountId)
-                            .orderByDesc(XianyuCookie::getCreatedTime)
-                            .last("LIMIT 1"));
-            if (cookie == null || cookie.getCookieText() == null || cookie.getCookieText().isBlank()) {
-                log.warn("【账号{}】安全验证失败：没有可用 Cookie", accountId);
-                return false;
-            }
+            boolean slotAcquired = false;
+            try {
+                attempt.stage(CAPACITY);
+                slotAcquired = captchaSlots.tryAcquire(1, TimeUnit.SECONDS);
+                if (!slotAcquired) return attempt.result(CAPACITY_EXCEEDED);
 
-            Map<String, String> originalCookies = XianyuSignUtils.parseCookies(cookie.getCookieText());
-            String previousX5Sec = findCookieIgnoreCase(originalCookies, "x5sec");
+                attempt.stage(COOKIE_LOAD);
+                XianyuCookie cookie = latestCaptchaCookie(accountId);
+                if (cookie == null || cookie.getId() == null || cookie.getCookieText() == null
+                        || cookie.getCookieText().isBlank()) return attempt.result(NO_COOKIE);
 
-            try (BrowserContext context = playwrightManager.createContext(accountId)) {
-                try {
-                    context.addCookies(buildBrowserCookies(originalCookies));
-                    Page page = context.newPage();
+                Map<String, String> originalCookies = XianyuSignUtils.parseCookies(cookie.getCookieText());
+                String previousX5Sec = findCookieIgnoreCase(originalCookies, "x5sec");
+                // One monotonic budget covers context creation, navigation and Cookie polling.
+                long deadline = captchaNowNanos()
+                        + TimeUnit.SECONDS.toNanos(captureOnly ? Math.clamp(captchaTimeoutSeconds, 1, 10)
+                        : Math.max(10, captchaTimeoutSeconds));
+                boolean saveBrowserState = !captureOnly;
+                try (BrowserContext context = playwrightManager.createContext(accountId)) {
                     try {
-                        page.navigate(verificationUrl,
-                                new Page.NavigateOptions()
-                                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
-                                        .setTimeout(TimeUnit.SECONDS.toMillis(Math.max(10, captchaTimeoutSeconds))));
-                    } catch (Exception navigateError) {
-                        // 验证页经常在滑块完成后主动终止导航；仍继续轮询浏览器 Cookie。
-                        log.debug("【账号{}】安全验证页面导航未正常结束，继续等待 Cookie: {}",
-                                accountId, navigateError.getMessage());
-                    }
-
-                    long deadline = System.currentTimeMillis()
-                            + TimeUnit.SECONDS.toMillis(Math.max(10, captchaTimeoutSeconds));
-                    while (System.currentTimeMillis() < deadline) {
-                        Map<String, String> browserCookies = readBrowserCookies(context);
-                        String currentX5Sec = findCookieIgnoreCase(browserCookies, "x5sec");
-                        if (currentX5Sec != null && !currentX5Sec.isBlank()
-                                && !currentX5Sec.equals(previousX5Sec)) {
-                            Map<String, String> mergedCookies = new LinkedHashMap<>(originalCookies);
-                            browserCookies.forEach((name, value) -> {
-                                if (name.toLowerCase(Locale.ROOT).startsWith("x5")) {
-                                    mergedCookies.put(name, value);
-                                }
-                            });
-                            removeCaptchaChallengeCookies(mergedCookies);
-                            persistCaptchaCookies(accountId, mergedCookies);
-                            log.info("【账号{}】安全验证完成，已回收新的 x5sec Cookie", accountId);
-                            return true;
+                        context.addCookies(buildBrowserCookies(originalCookies));
+                        Page page = context.newPage();
+                        attempt.stage(NAVIGATION);
+                        long remaining = remainingCaptchaMillis(deadline);
+                        if (remaining <= 0) return attempt.result(TIMED_OUT);
+                        try {
+                            page.navigate(verificationUrl.trim(), new Page.NavigateOptions()
+                                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                                    .setTimeout(remaining));
+                        } catch (RuntimeException navigateError) {
+                            // A successful challenge may abort navigation. Never log its URL/credentials.
+                            log.debug("captcha_navigation accountId={} errorType={}",
+                                    accountId, navigateError.getClass().getSimpleName());
                         }
-                        Thread.sleep(CAPTCHA_POLL_INTERVAL_MS);
-                    }
-                } finally {
-                    playwrightManager.saveContext(accountId, context);
-                }
-            }
 
-            log.warn("【账号{}】安全验证超时，未检测到新的 x5sec Cookie", accountId);
-            return false;
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            log.warn("【账号{}】安全验证被中断", accountId);
-            return false;
-        } catch (Exception exception) {
-            log.warn("【账号{}】安全验证浏览器执行失败: {}", accountId, exception.getMessage());
-            return false;
-        } finally {
-            if (slotAcquired) {
-                captchaSlots.release();
+                        // Capture the next real component automatically; no full-page screenshots.
+                        if (attempt.canCapture()) attempt.stage(COMPONENT_CAPTURE);
+                        long captureDeadline = Math.min(deadline, captchaNowNanos() + TimeUnit.SECONDS.toNanos(3));
+                        while (attempt.canCapture() && remainingCaptchaMillis(captureDeadline) > 0) {
+                            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                            if (page.isClosed()) return attempt.result(PAGE_CLOSED);
+                            if (attempt.observe(page, remainingCaptchaMillis(captureDeadline))) break;
+                            long delay = Math.min(CAPTCHA_POLL_INTERVAL_MS, remainingCaptchaMillis(captureDeadline));
+                            if (delay > 0) page.waitForTimeout(delay);
+                        }
+                        // Headless observation is not automatic challenge completion or credential acceptance.
+                        if (captureOnly) return attempt.result(HEADLESS_WITHOUT_REMOTE);
+
+                        attempt.stage(COOKIE_POLL);
+                        while (remainingCaptchaMillis(deadline) > 0) {
+                            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                            if (page.isClosed()) return attempt.result(PAGE_CLOSED);
+                            Map<String, String> browserCookies = readBrowserCookies(context);
+                            String currentX5Sec = findCookieIgnoreCase(browserCookies, "x5sec");
+                            if (currentX5Sec != null && !currentX5Sec.isBlank()
+                                    && !currentX5Sec.equals(previousX5Sec)) {
+                                Map<String, String> mergedCookies = mergeCaptchaCookies(originalCookies, browserCookies);
+                                attempt.stage(COOKIE_SAVE);
+                                saveBrowserState = false;
+                                if (!persistCaptchaCookies(accountId, cookie, mergedCookies, context)) {
+                                    return attempt.result(SUPERSEDED);
+                                }
+                                // This is credential collection, not proof that the platform accepted it.
+                                return attempt.result(CREDENTIAL_CAPTURED);
+                            }
+                            long waitMillis = Math.min(CAPTCHA_POLL_INTERVAL_MS, remainingCaptchaMillis(deadline));
+                            if (waitMillis > 0) page.waitForTimeout(waitMillis);
+                        }
+                        return attempt.result(TIMED_OUT);
+                    } finally {
+                        // A completed old challenge must not overwrite a new login's profile.
+                        if (saveBrowserState) saveUnchangedCaptchaContext(accountId, cookie, context);
+                    }
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return attempt.result(INTERRUPTED);
+            } catch (Exception exception) {
+                log.warn("captcha_browser accountId={} errorType={}",
+                        accountId, exception.getClass().getSimpleName());
+                return attempt.result(ERROR);
+            } finally {
+                if (slotAcquired) captchaSlots.release();
+                captchaAccountsInProgress.remove(accountId);
             }
-            accountLock.unlock();
-            captchaLocks.remove(accountId, accountLock);
         }
+    }
+
+    long captchaNowNanos() { return System.nanoTime(); }
+
+    private long remainingCaptchaMillis(long deadline) {
+        return TimeUnit.NANOSECONDS.toMillis(Math.max(0L, deadline - captchaNowNanos()));
+    }
+
+    static boolean isTrustedCaptchaUrl(String value) {
+        if (value == null || value.isBlank()) return false;
+        try {
+            URI uri = URI.create(value.trim());
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+            boolean trusted = List.of("goofish.com", "taobao.com", "alibaba.com").stream()
+                    .anyMatch(domain -> host.equals(domain) || host.endsWith("." + domain));
+            return "https".equalsIgnoreCase(uri.getScheme()) && trusted
+                    && uri.getUserInfo() == null && (uri.getPort() == -1 || uri.getPort() == 443);
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    private XianyuCookie latestCaptchaCookie(Long accountId) {
+        return cookieMapper.selectOne(new LambdaQueryWrapper<XianyuCookie>()
+                .eq(XianyuCookie::getXianyuAccountId, accountId)
+                .orderByDesc(XianyuCookie::getCreatedTime).orderByDesc(XianyuCookie::getId)
+                .last("LIMIT 1"));
+    }
+
+    static Map<String, String> mergeCaptchaCookies(Map<String, String> original, Map<String, String> browser) {
+        Map<String, String> merged = new LinkedHashMap<>(original);
+        browser.forEach((name, value) -> {
+            if (name.toLowerCase(Locale.ROOT).startsWith("x5")) {
+                merged.keySet().removeIf(existing -> name.equalsIgnoreCase(existing));
+                merged.put(name.toLowerCase(Locale.ROOT), value);
+            }
+        });
+        removeCaptchaChallengeCookies(merged);
+        return merged;
     }
 
     private Map<String, String> readBrowserCookies(BrowserContext context) {
@@ -553,15 +599,39 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
         return result;
     }
 
-    private void persistCaptchaCookies(Long accountId, Map<String, String> cookies) {
-        String cookieText = clearDuplicateCookies(XianyuSignUtils.formatCookies(cookies));
-        String mh5tk = findCookieIgnoreCase(cookies, "_m_h5_tk");
-        cookieMapper.update(null,
-                new LambdaUpdateWrapper<XianyuCookie>()
-                        .eq(XianyuCookie::getXianyuAccountId, accountId)
-                        .set(XianyuCookie::getCookieText, cookieText)
-                        .set(XianyuCookie::getCookieStatus, 1)
-                        .set(mh5tk != null && !mh5tk.isBlank(), XianyuCookie::getMH5Tk, mh5tk));
+    private void saveUnchangedCaptchaContext(Long accountId, XianyuCookie original, BrowserContext context) {
+        credentialUpdateCoordinator.withAccountLock(accountId, () -> {
+            XianyuCookie latest = latestCaptchaCookie(accountId);
+            if (latest != null && Objects.equals(latest.getId(), original.getId())
+                    && Objects.equals(latest.getCookieText(), original.getCookieText())) {
+                playwrightManager.saveContext(accountId, context);
+            }
+        });
+    }
+
+    boolean persistCaptchaCookies(Long accountId, XianyuCookie original, Map<String, String> cookies,
+                                  BrowserContext context) {
+        return credentialUpdateCoordinator.withAccountLock(accountId, () -> {
+            XianyuCookie latest = latestCaptchaCookie(accountId);
+            if (latest == null || original.getId() == null
+                    || !Objects.equals(latest.getId(), original.getId())
+                    || !Objects.equals(latest.getCookieText(), original.getCookieText())) return false;
+            String cookieText = clearDuplicateCookies(XianyuSignUtils.formatCookies(cookies));
+            String mh5tk = findCookieIgnoreCase(cookies, "_m_h5_tk");
+            // Compare-and-set one row: never replace newer credentials or mark them verified here.
+            int updated = cookieMapper.update(null, new LambdaUpdateWrapper<XianyuCookie>()
+                    .eq(XianyuCookie::getId, original.getId())
+                    .eq(XianyuCookie::getXianyuAccountId, accountId)
+                    .eq(XianyuCookie::getCookieText, original.getCookieText())
+                    .set(XianyuCookie::getCookieText, cookieText)
+                    .set(XianyuCookie::getWebsocketToken, null)
+                    .set(XianyuCookie::getTokenExpireTime, null)
+                    .set(mh5tk != null && !mh5tk.isBlank(), XianyuCookie::getMH5Tk, mh5tk));
+            if (updated != 1) return false;
+            // Keep database and profile updates in the same local credential-update critical section.
+            playwrightManager.saveContext(accountId, context);
+            return true;
+        });
     }
 
     static void removeCaptchaChallengeCookies(Map<String, String> cookies) {

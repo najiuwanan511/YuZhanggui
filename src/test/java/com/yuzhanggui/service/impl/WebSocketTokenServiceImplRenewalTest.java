@@ -29,6 +29,27 @@ import static org.mockito.Mockito.when;
 class WebSocketTokenServiceImplRenewalTest {
 
     @Test
+    void newVerificationEpisodeWithoutUrlIsAutomaticallyRecordedOnce(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var service = new WebSocketTokenServiceImpl();
+        var diagnostics = new com.yuzhanggui.captcha.CaptchaAttemptDiagnostics();
+        var store = new com.yuzhanggui.captcha.CaptchaEvidenceStore(directory.toString(), true, 100);
+        ReflectionTestUtils.setField(diagnostics, "evidenceStore", store);
+        ReflectionTestUtils.setField(service, "captchaDiagnostics", diagnostics);
+        ReflectionTestUtils.setField(service, "xianyuAccountMapper", mock(XianyuAccountMapper.class));
+        ReflectionTestUtils.setField(service, "webSocketService", mock(WebSocketService.class));
+        service.pauseForVerification(7L, null, "PRIVATE_FIXTURE_REASON");
+        service.pauseForVerification(7L, null, "PRIVATE_FIXTURE_REASON");
+        assertEquals(1, store.history().records().size());
+        assertEquals(com.yuzhanggui.captcha.CaptchaAttemptDiagnostics.Outcome.VERIFICATION_REQUIRED,
+                store.history().records().getFirst().outcome());
+        try (var files = java.nio.file.Files.list(directory)) {
+            for (var file : files.toList())
+                org.junit.jupiter.api.Assertions.assertFalse(java.nio.file.Files.readString(file).contains("PRIVATE_FIXTURE_REASON"));
+        }
+    }
+
+    @Test
     void sessionExpiryStartsPromptCoalescedRenewalAndReconnects() {
         WebSocketTokenServiceImpl service = new WebSocketTokenServiceImpl();
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);

@@ -526,15 +526,17 @@ public class WebSocketController {
     @PostMapping("/captcha/verification/complete")
     public ResultObject<CaptchaVerificationRespDTO> completeCaptchaVerification(
             @RequestBody ClearCaptchaWaitReqDTO reqDTO) {
-        if (reqDTO.getXianyuAccountId() == null) {
+        if (reqDTO.getXianyuAccountId() == null || reqDTO.getXianyuAccountId() <= 0) {
             return ResultObject.failed("账号ID不能为空");
         }
         Long accountId = reqDTO.getXianyuAccountId();
-        boolean connected = false;
+        // Read actual runtime state; polling this endpoint must not replay old credentials.
+        boolean pending = webSocketTokenService.isCaptchaPending(accountId);
+        boolean connected = !pending && webSocketService.isConnected(accountId);
 
         CaptchaVerificationRespDTO result = new CaptchaVerificationRespDTO();
         result.setConnected(connected);
-        result.setNeedCaptcha(webSocketTokenService.isCaptchaPending(accountId));
+        result.setNeedCaptcha(pending);
         result.setCaptchaUrl(webSocketTokenService.getCaptchaUrl(accountId));
         result.setCaptchaRemoteEnabled(captchaRemoteEnabled);
         result.setCaptchaRemoteUrl(captchaRemoteUrl);
@@ -543,6 +545,11 @@ public class WebSocketController {
                 ? "请打开飞牛 noVNC 远程验证画面完成滑块；验证通过后系统会自动回收 x5sec 并恢复连接。"
                 : "网页验证不会自动把浏览器 Cookie 传回服务器，请完成验证后更新 Cookie；更新后系统才会重新获取 Token 并恢复连接");
 
+        if (connected) {
+            result.setMessage("已确认消息连接恢复");
+            return ResultObject.success(result, result.getMessage());
+        }
+        if (!pending) result.setMessage("尚未确认消息连接恢复，请稍后检查连接状态");
         return new ResultObject<>(1001, result.getMessage(), result);
     }
 

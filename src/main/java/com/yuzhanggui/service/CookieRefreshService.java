@@ -37,11 +37,11 @@ public interface CookieRefreshService {
 
     /**
      * 在该账号独立的浏览器 Context 中完成平台安全验证，并回写新的 x5sec Cookie。
-     * 验证成功后由调用方清理 Token 缓存并重新获取 Token。
+     * 凭证写回后由调用方重新获取 Token 确认平台结果；返回 true 不代表验证通过或连接恢复。
      *
      * @param accountId 账号 ID
      * @param verificationUrl 平台返回的最新验证地址
-     * @return 是否拿到新的 x5sec 凭证
+     * @return 是否取得并成功持久化新的 x5sec 凭证
      */
     boolean completeCaptcha(Long accountId, String verificationUrl);
     

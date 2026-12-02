@@ -50,6 +50,10 @@ app:
     remote-url: ${CAPTCHA_BROWSER_REMOTE_URL:}
     # 每个账号复用独立的浏览器存储状态和固定指纹；Docker中位于持久化/app/data卷。
     profile-dir: ${CAPTCHA_BROWSER_PROFILE_DIR:./data/browser-profiles}
+      # 下次出现验证时自动记录；只截取已知验证组件，不保存整页、Cookie、Token 或 URL。
+      evidence-enabled: ${CAPTCHA_EVIDENCE_ENABLED:true}
+      evidence-dir: ${CAPTCHA_EVIDENCE_DIR:./data/captcha-evidence}
+      evidence-max-records: ${CAPTCHA_EVIDENCE_MAX_RECORDS:100}
 
 # AI功能开关（默认开启，API Key从数据库xianyu_sys_setting表读取，未配置时AI功能自动降级）
 ai:
