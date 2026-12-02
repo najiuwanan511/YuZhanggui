@@ -17,19 +17,19 @@ import static org.junit.jupiter.api.Assertions.*;
 class SystemUpdateServiceTest {
 
     @Test
-    void release109IsOfferedTo108Installations() throws Exception {
+    void release110IsOfferedTo108Installations() throws Exception {
         var status = new SystemUpdateStatusRespDTO();
         status.setCurrentVersion("1.0.8");
         var release = objectMapper.readTree("""
-                {"tag_name":"v1.0.9","draft":false,"prerelease":false,
-                 "html_url":"https://github.com/najiuwanan511/YuZhanggui/releases/tag/v1.0.9",
+                {"tag_name":"v1.0.10","draft":false,"prerelease":false,
+                 "html_url":"https://github.com/najiuwanan511/YuZhanggui/releases/tag/v1.0.10",
                  "body":"- 验证自动留痕与连接恢复修复"}
                 """);
         assertTrue(service.applyLatestRelease(release, status));
         service.applyReleaseVersionStatus(status);
-        assertEquals("1.0.9", status.getLatestVersion());
+        assertEquals("1.0.10", status.getLatestVersion());
         assertTrue(status.isUpdateAvailable());
-        assertEquals("发现正式版本 V1.0.9，可以在线更新", status.getMessage());
+        assertEquals("发现正式版本 V1.0.10，可以在线更新", status.getMessage());
     }
 
     @Test
