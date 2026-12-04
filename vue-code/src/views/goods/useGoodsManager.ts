@@ -227,6 +227,7 @@ export function useGoodsManager() {
 
   // 刷新商品数据
   const handleRefresh = async () => {
+    if (refreshing.value) return
     if (selectedAccountId.value === null) {
       showInfo('请先选择账号')
       return
@@ -244,6 +245,7 @@ export function useGoodsManager() {
       const jobs: Array<{ syncId: string; accountName: string }> = []
       let successAccounts = 0
       let successItems = 0
+      let partialAccounts = 0
       const failedAccounts: Array<{ name: string; reason: string }> = []
       for (const account of targetAccounts) {
         const accountName = account.accountNote || account.unb || `账号 ${account.id}`
@@ -252,11 +254,12 @@ export function useGoodsManager() {
           if ((response.code === 0 || response.code === 200) && response.data?.success) {
             successAccounts++
             successItems += response.data.successCount || 0
+            if (response.data.complete === false) partialAccounts++
             if (response.data.syncId) jobs.push({ syncId: response.data.syncId, accountName })
           } else {
             failedAccounts.push({
               name: accountName,
-              reason: response.msg || '商品列表同步未完成'
+              reason: response.data?.message || response.msg || '商品列表同步未完成'
             })
           }
         } catch (error) {
@@ -267,7 +270,12 @@ export function useGoodsManager() {
       await loadGoods()
       if (successAccounts > 0) {
         const failureText = failedAccounts.length > 0 ? `，${failedAccounts.length} 个账号失败` : ''
-        showSuccess(`已同步 ${successAccounts} 个账号、${successItems} 个商品${failureText}`)
+        const summary = `已更新 ${successAccounts} 个账号、${successItems} 个商品${failureText}`
+        if (partialAccounts > 0) {
+          showInfo(`${summary}；${partialAccounts} 个账号只更新了部分列表，未同步到的商品状态已保留。`)
+        } else {
+          showSuccess(summary)
+        }
       } else {
         const failures = failedAccounts
           .map(({ name, reason }) => `${name}：${reason}`)

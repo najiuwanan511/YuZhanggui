@@ -83,29 +83,24 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
         String syncId;
         Long accountId;
         int totalCount;
-        int completedCount = 0;
-        int successCount = 0;
-        int failedCount = 0;
-        int deferredCount = 0;
-        boolean verificationRequired = false;
-        String captchaUrl = null;
-        boolean isCompleted = false;
-        boolean isRunning = true;
-        String currentItemId = null;
-        String message = "同步中...";
+        volatile int completedCount = 0;
+        volatile int successCount = 0;
+        volatile int failedCount = 0;
+        volatile int deferredCount = 0;
+        volatile boolean verificationRequired = false;
+        volatile String captchaUrl = null;
+        volatile boolean isCompleted = false;
+        volatile boolean isRunning = true;
+        volatile String currentItemId = null;
+        volatile String message = "同步中...";
         long startTime;
-        long lastProgressTime;
-        boolean cancelled = false;
+        volatile long lastProgressTime;
+        volatile boolean cancelled = false;
+        volatile boolean timedOut = false;
     }
 
     @Override
     public String startSync(Long accountId, List<ItemDTO> items) {
-        if (isSyncing(accountId)) {
-            String existingSyncId = accountSyncMap.get(accountId);
-            log.info("账号已有同步任务进行中: accountId={}, syncId={}", accountId, existingSyncId);
-            return existingSyncId;
-        }
-
         String syncId = UUID.randomUUID().toString();
         SyncProgress progress = new SyncProgress();
         progress.syncId = syncId;
@@ -115,7 +110,11 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
         progress.lastProgressTime = progress.startTime;
 
         progressMap.put(syncId, progress);
-        accountSyncMap.put(accountId, syncId);
+        String existing = accountSyncMap.putIfAbsent(accountId, syncId);
+        if (existing != null) {
+            progressMap.remove(syncId, progress);
+            return progressMap.containsKey(existing) ? existing : null;
+        }
 
         if (isVerificationPaused(accountId)) {
             progress.isCompleted = true;
@@ -123,7 +122,7 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
             progress.verificationRequired = true;
             progress.deferredCount = items.size();
             progress.message = "账号正在等待安全验证，商品详情同步已暂停";
-            accountSyncMap.remove(accountId);
+            accountSyncMap.remove(accountId, syncId);
             return syncId;
         }
 
@@ -131,13 +130,18 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
             progress.isCompleted = true;
             progress.isRunning = false;
             progress.message = "No items need detail sync";
-            accountSyncMap.remove(accountId);
+            accountSyncMap.remove(accountId, syncId);
             return syncId;
         }
 
-        String cookieStr = accountService.getCookieByAccountId(accountId);
-
-        self.executeSync(syncId, accountId, items, cookieStr);
+        try {
+            String cookieStr = accountService.getCookieByAccountId(accountId);
+            self.executeSync(syncId, accountId, items, cookieStr);
+        } catch (RuntimeException e) {
+            accountSyncMap.remove(accountId, syncId);
+            progressMap.remove(syncId, progress);
+            throw e;
+        }
 
         log.info("启动异步详情同步: syncId={}, accountId={}, itemCount={}", syncId, accountId, items.size());
         return syncId;
@@ -147,18 +151,14 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
     @Override
     public void executeSync(String syncId, Long accountId, List<ItemDTO> items, String cookieStr) {
         SyncProgress progress = progressMap.get(syncId);
-        if (progress == null) {
-            log.error("同步进度不存在: syncId={}", syncId);
+        if (progress == null || !syncId.equals(accountSyncMap.get(accountId))) {
+            log.warn("详情任务已不存在或不再属于该账号: syncId={}", syncId);
             return;
         }
 
         try {
             for (ItemDTO item : items) {
-                if (progress.cancelled) {
-                    progress.message = "同步已取消";
-                    progress.lastProgressTime = System.currentTimeMillis();
-                    break;
-                }
+                if (progress.cancelled) break;
 
                 String itemId = item.getDetailParams() != null ? item.getDetailParams().getItemId() : item.getId();
                 if (itemId == null || itemId.isEmpty()) {
@@ -178,8 +178,22 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
                     break;
                 }
 
+                if (progress.cancelled) break;
+                if (isVerificationPaused(accountId)) {
+                    progress.verificationRequired = true;
+                    progress.deferredCount = progress.totalCount - progress.completedCount;
+                    progress.message = "账号正在等待安全验证，商品详情同步已暂停";
+                    break;
+                }
+
                 DetailSyncResult result = fetchAndSaveDetail(itemId, cookieStr, accountId);
-                
+                // 即使此时任务已取消，已经收到的验证要求仍需执行账号暂停。
+                if (result.verificationRequired()) {
+                    webSocketTokenService.pauseForVerification(accountId, result.captchaUrl(),
+                            "商品详情接口要求安全验证");
+                }
+                if (progress.cancelled) break;
+
                 progress.completedCount++;
                 progress.lastProgressTime = System.currentTimeMillis();
                 if (result.success()) {
@@ -189,8 +203,6 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
                 }
 
                 if (result.verificationRequired()) {
-                    webSocketTokenService.pauseForVerification(accountId, result.captchaUrl(),
-                            "商品详情接口要求安全验证");
                     progress.verificationRequired = true;
                     progress.captchaUrl = result.captchaUrl();
                     progress.deferredCount = Math.max(0, progress.totalCount - progress.completedCount);
@@ -201,29 +213,31 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
                             accountId, itemId, result.message());
                     break;
                 }
-
-                progress.message = String.format("同步进度: %d/%d", progress.completedCount, progress.totalCount);
             }
 
-            progress.isCompleted = true;
-            progress.isRunning = false;
-            progress.currentItemId = null;
-            if (!progress.verificationRequired) {
-                progress.message = String.format("详情同步完成: 成功%d, 失败%d", progress.successCount, progress.failedCount);
+            synchronized (progress) {
+                if (!progress.timedOut && !progress.verificationRequired) {
+                    progress.message = progress.cancelled ? "同步已取消"
+                            : String.format("详情同步完成: 成功%d, 失败%d", progress.successCount, progress.failedCount);
+                }
             }
-
         } catch (Exception e) {
             log.error("异步同步异常: syncId={}", syncId, e);
-            progress.isCompleted = true;
-            progress.isRunning = false;
-            progress.message = "同步失败: " + e.getMessage();
+            synchronized (progress) {
+                if (!progress.timedOut) progress.message = "同步失败，请稍后重试";
+            }
         } finally {
-            accountSyncMap.remove(accountId);
+            synchronized (progress) {
+                progress.currentItemId = null;
+                progress.isRunning = false;
+                progress.isCompleted = true;
+            }
+            accountSyncMap.remove(accountId, syncId);
         }
     }
 
     /**
-     * 详情接口仍是首选；只有接口失败、返回空内容或进入验证态时才读取商品 H5 页面。
+     * 详情接口失败或未返回文字时可读取 H5；要求人工验证时直接暂停。
      * H5 读取仅用于获取页面上的正文，不会点击、拖动或尝试绕过任何安全验证。
      */
     private DetailSyncResult fetchAndSaveDetail(String itemId, String cookieStr, Long accountId) {
@@ -388,6 +402,18 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
             log.warn("同步单个商品参数无效: accountId={}, itemId={}", accountId, itemId);
             return buildSingleSyncResult(false, false, "商品信息不完整，无法同步详情");
         }
+        String operationId = UUID.randomUUID().toString();
+        if (accountSyncMap.putIfAbsent(accountId, operationId) != null) {
+            return buildSingleSyncResult(false, false, "该账号已有商品详情同步任务，请等待完成后重试");
+        }
+        try {
+            return syncSingleOwned(accountId, itemId);
+        } finally {
+            accountSyncMap.remove(accountId, operationId);
+        }
+    }
+
+    private SyncSingleItemRespDTO syncSingleOwned(Long accountId, String itemId) {
         if (isVerificationPaused(accountId)) {
             return buildSingleSyncResult(false, true, "账号正在等待安全验证，商品详情同步已暂停");
         }
@@ -572,9 +598,12 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
     public void cancelSync(String syncId) {
         SyncProgress progress = progressMap.get(syncId);
         if (progress != null) {
-            progress.cancelled = true;
-            progress.message = "正在取消同步...";
-            progress.lastProgressTime = System.currentTimeMillis();
+            synchronized (progress) {
+                if (progress.isCompleted || progress.timedOut) return;
+                progress.cancelled = true;
+                progress.message = "正在取消同步...";
+                progress.lastProgressTime = System.currentTimeMillis();
+            }
             log.info("取消同步: syncId={}", syncId);
         }
     }
@@ -587,25 +616,25 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
         }
         SyncProgress progress = progressMap.get(syncId);
         closeStaleProgress(progress);
-        return progress != null && progress.isRunning && !progress.isCompleted;
+        return accountSyncMap.containsKey(accountId);
     }
 
     private void closeStaleProgress(SyncProgress progress) {
         if (progress == null || progress.isCompleted || !progress.isRunning) {
             return;
         }
-        long now = System.currentTimeMillis();
-        long startedAt = progress.startTime > 0 ? progress.startTime : now;
-        long lastChangedAt = progress.lastProgressTime > 0 ? progress.lastProgressTime : startedAt;
-        if (now - startedAt < MAX_SYNC_RUNNING_MS && now - lastChangedAt < MAX_SYNC_STALE_MS) {
-            return;
+        synchronized (progress) {
+            if (progress.isCompleted || !progress.isRunning) return;
+            long now = System.currentTimeMillis();
+            if (now - progress.startTime < MAX_SYNC_RUNNING_MS && now - progress.lastProgressTime < MAX_SYNC_STALE_MS) return;
+            progress.cancelled = true;
+            progress.timedOut = true;
+            progress.message = "详情同步超时，已保留商品基础信息";
+            progress.isRunning = false;
+            progress.isCompleted = true;
+            // 保留占用直到工作线程退出，避免旧任务尚在请求时启动新任务。
         }
-        progress.isCompleted = true;
-        progress.isRunning = false;
-        progress.failedCount += Math.max(0, progress.totalCount - progress.completedCount);
-        progress.message = "详情同步超时，已保留商品基础信息";
-        accountSyncMap.remove(progress.accountId);
-        log.warn("Detail sync timed out and was closed: syncId={}, accountId={}, completed={}/{}",
+        log.warn("Detail sync timed out: syncId={}, accountId={}, completed={}/{}",
                 progress.syncId, progress.accountId, progress.completedCount, progress.totalCount);
     }
 }

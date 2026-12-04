@@ -7,6 +7,7 @@ import java.util.List;
 @Data
 public class RefreshItemsRespDTO {
     private Boolean success;
+    private Boolean complete;
     private Integer totalCount;
     private Integer successCount;
     private List<String> updatedItemIds;

@@ -27,6 +27,10 @@ public class ItemListRespDTO {
      * 当前页商品数量
      */
     private Integer currentCount;
+
+    /** 原始卡片数与平台分页标志；缺少卡片列表时 rawCount 为 null。 */
+    private Integer rawCount;
+    private Boolean hasNextPage;
     
     /**
      * 已保存数量

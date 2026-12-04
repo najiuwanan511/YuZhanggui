@@ -408,7 +408,7 @@ const submitBatchUpdate = async () => {
           @click="handleRefresh"
         >
           <IconRefresh />
-          <span class="mobile-hidden">同步闲鱼商品</span>
+          <span class="mobile-hidden">刷新商品列表</span>
         </button>
 
         <span v-if="total > 0 && !isMobile" class="goods__count">

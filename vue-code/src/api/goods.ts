@@ -52,6 +52,7 @@ export interface GoodsDetailResponse {
 // 刷新商品响应
 export interface RefreshItemsResponse {
   success: boolean;
+  complete?: boolean;
   totalCount: number;
   successCount: number;
   updatedItemIds: string[];
@@ -105,7 +106,7 @@ export function refreshGoods(xianyuAccountId: number) {
   return request<RefreshItemsResponse>({
     url: '/items/refresh',
     method: 'POST',
-    data: { xianyuAccountId }
+    data: { xianyuAccountId, syncDetails: false }
   });
 }
 

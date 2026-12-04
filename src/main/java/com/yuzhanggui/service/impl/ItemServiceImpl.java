@@ -148,19 +148,6 @@ public class ItemServiceImpl implements ItemService {
                 log.info("获取商品列表成功: cookieId={}, 商品数量={}", 
                         reqDTO.getCookieId(), respDTO.getCurrentCount());
                 
-                // 保存商品信息到数据库
-                if (respDTO.getItems() != null && !respDTO.getItems().isEmpty()) {
-                    try {
-                        // 获取账号ID
-                        Long accountId = getAccountIdFromCookieId(reqDTO.getCookieId());
-                        int savedCount = goodsInfoService.batchSaveOrUpdateGoodsInfo(respDTO.getItems(), accountId);
-                        log.info("商品信息已保存到数据库: 成功数量={}, accountId={}", savedCount, accountId);
-                    } catch (Exception e) {
-                        log.error("保存商品信息到数据库失败", e);
-                        // 不影响主流程，继续返回结果
-                    }
-                }
-                
                 return ResultObject.success(respDTO);
             } else {
                 log.error("获取商品列表失败: success=false");
@@ -206,6 +193,10 @@ public class ItemServiceImpl implements ItemService {
                 return ResultObject.failed("账号ID不能为空");
             }
             
+            if (reqDTO.getPageSize() == null || reqDTO.getPageSize() <= 0) {
+                return ResultObject.failed("每页商品数量必须大于 0");
+            }
+
             // 根据账号ID获取Cookie
             String cookieStr = accountService.getCookieByAccountId(reqDTO.getXianyuAccountId());
             if (cookieStr == null || cookieStr.isEmpty()) {
@@ -220,25 +211,27 @@ public class ItemServiceImpl implements ItemService {
             respDTO.setUpdatedItemIds(new ArrayList<>());
             
             List<ItemDTO> allItems = new ArrayList<>();
+            boolean reachedLastPage = false;
+            boolean allCardsParsed = true;
             int pageNumber = 1;
 
             // 自动分页获取所有商品
             while (true) {
-                // 检查是否达到最大页数（maxPages为null或0表示不限制）
-                if (reqDTO.getMaxPages() != null && reqDTO.getMaxPages() > 0 && pageNumber > reqDTO.getMaxPages()) {
-                    log.info("达到最大页数限制: {}", reqDTO.getMaxPages());
-                    break;
-                }
-
                 // 获取当前页
                 ItemListReqDTO pageReqDTO = new ItemListReqDTO();
                 pageReqDTO.setCookieId(String.valueOf(reqDTO.getXianyuAccountId()));
                 pageReqDTO.setPageNumber(pageNumber);
                 pageReqDTO.setPageSize(reqDTO.getPageSize());
 
-                ResultObject<ItemListRespDTO> pageResult = getItemList(pageReqDTO);
+                ResultObject<ItemListRespDTO> pageResult;
+                try {
+                    pageResult = getItemList(pageReqDTO);
+                } catch (com.yuzhanggui.exception.BusinessException e) {
+                    if (pageNumber == 1) throw e;
+                    break; // 仍保存前面已取得的商品，但不用于核对未见商品。
+                }
                 
-                if (pageResult.getCode() != 200 || pageResult.getData() == null || !pageResult.getData().getSuccess()) {
+                if (pageResult.getCode() != 200 || pageResult.getData() == null || !Boolean.TRUE.equals(pageResult.getData().getSuccess())) {
                     log.error("获取第{}页失败", pageNumber);
                     // 如果是第一页就失败了，返回错误
                     if (pageNumber == 1) {
@@ -249,18 +242,24 @@ public class ItemServiceImpl implements ItemService {
                 }
 
                 ItemListRespDTO pageData = pageResult.getData();
-                if (pageData.getItems() == null || pageData.getItems().isEmpty()) {
-                    log.info("第{}页没有数据，刷新完成", pageNumber);
+                Integer rawCount = pageData.getRawCount();
+                if (rawCount == null) {
+                    log.warn("商品列表缺少卡片数据: accountId={}, page={}", reqDTO.getXianyuAccountId(), pageNumber);
                     break;
                 }
-
+                if (rawCount != pageData.getItems().size()) {
+                    allCardsParsed = false;
+                }
                 allItems.addAll(pageData.getItems());
                 log.info("第{}页获取到{}个商品", pageNumber, pageData.getItems().size());
 
-                // 如果当前页商品数量少于页面大小，说明已经是最后一页
-                if (pageData.getItems().size() < reqDTO.getPageSize()) {
-                    log.info("第{}页商品数量({})少于页面大小({})，刷新完成", 
-                            pageNumber, pageData.getItems().size(), reqDTO.getPageSize());
+                Boolean hasNext = pageData.getHasNextPage();
+                if (Boolean.FALSE.equals(hasNext) || (hasNext == null && rawCount < reqDTO.getPageSize())) {
+                    reachedLastPage = true;
+                    break;
+                }
+                if (rawCount == 0 || (reqDTO.getMaxPages() != null && reqDTO.getMaxPages() > 0
+                        && pageNumber >= reqDTO.getMaxPages())) {
                     break;
                 }
 
@@ -286,8 +285,9 @@ public class ItemServiceImpl implements ItemService {
                     }
                 }
                 
-                // 标记本地有但远程没有的在售商品为已下架
-                goodsInfoService.markOfflineIfNotInRemote(accountId, remoteItemIds);
+                // 只有完整且可识别的快照才用于更新未出现的商品状态。
+                boolean complete = reachedLastPage && allCardsParsed && remoteItemIds.size() == allItems.size();
+                respDTO.setComplete(complete);
                 
                 // 保存商品并收集成功的商品ID
                 for (ItemDTO item : allItems) {
@@ -304,13 +304,22 @@ public class ItemServiceImpl implements ItemService {
                 }
                 
                 respDTO.setSuccessCount(respDTO.getUpdatedItemIds().size());
-                respDTO.setSuccess(true);
-                respDTO.setMessage("刷新成功");
-                
-                if (!Boolean.FALSE.equals(reqDTO.getSyncDetails())) {
+                respDTO.setSuccess(respDTO.getSuccessCount() > 0);
+                if (complete && respDTO.getSuccessCount().equals(respDTO.getTotalCount())) {
+                    goodsInfoService.markOfflineIfNotInRemote(accountId, remoteItemIds);
+                    respDTO.setMessage("商品列表已更新");
+                } else {
+                    respDTO.setComplete(false);
+                    respDTO.setMessage("商品列表仅部分更新，未同步到的商品状态已保留");
+                }
+
+                if (Boolean.TRUE.equals(respDTO.getComplete()) && Boolean.TRUE.equals(reqDTO.getSyncDetails())) {
                     try {
                         String syncId = itemDetailSyncService.startSync(reqDTO.getXianyuAccountId(), allItems);
                         respDTO.setSyncId(syncId);
+                        if (syncId == null) {
+                            respDTO.setMessage("商品列表已更新，该账号已有详情同步任务");
+                        }
                     } catch (Exception detailSyncException) {
                         // The list is already saved. A detail-sync failure must not be
                         // reported to the user as an account connection failure.
@@ -324,11 +333,11 @@ public class ItemServiceImpl implements ItemService {
                         reqDTO.getXianyuAccountId(), respDTO.getTotalCount(), respDTO.getSuccessCount(), respDTO.getSyncId());
             } else {
                 respDTO.setSuccessCount(0);
-                // A paid item disappears from the seller's on-sale group. An empty
-                // group is a successful sync, not an account connection error.
-                respDTO.setSuccess(true);
-                respDTO.setMessage("同步完成，当前没有在售商品");
-                log.info("刷新商品数据完成，当前没有在售商品: accountId={}", reqDTO.getXianyuAccountId());
+                // 空快照不批量修改本地商品状态。
+                boolean complete = reachedLastPage && allCardsParsed;
+                respDTO.setComplete(complete);
+                respDTO.setSuccess(complete);
+                respDTO.setMessage(complete ? "同步完成，当前没有在售商品" : "商品列表未完整获取，原状态已保留");
             }
 
             return ResultObject.success(respDTO);
@@ -829,6 +838,11 @@ public class ItemServiceImpl implements ItemService {
                     log.info("cardList存在: {}, size: {}", cardList != null, cardList != null ? cardList.size() : 0);
                     
                     if (cardList != null) {
+                        respDTO.setRawCount(cardList.size());
+                        Object nextPage = data.get("nextPage");
+                        if (nextPage instanceof Boolean hasNextPage) {
+                            respDTO.setHasNextPage(hasNextPage);
+                        }
                         for (Map<String, Object> card : cardList) {
                             Map<String, Object> cardData = (Map<String, Object>) card.get("cardData");
                             if (cardData != null) {
@@ -841,7 +855,6 @@ public class ItemServiceImpl implements ItemService {
                 }
 
                 respDTO.setCurrentCount(respDTO.getItems().size());
-                respDTO.setSavedCount(respDTO.getItems().size());
                 log.info("解析完成，商品数量: {}", respDTO.getItems().size());
             } else {
                 log.warn("API调用失败，ret: {}", ret);
