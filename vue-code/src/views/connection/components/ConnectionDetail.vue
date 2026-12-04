@@ -3,6 +3,8 @@ import { ref, watch, computed, onBeforeUnmount } from 'vue'
 import { showConfirm } from '@/utils/confirm'
 import { toast } from '@/utils/toast'
 import { getConnectionStatus, startConnection, stopConnection, refreshToken } from '@/api/websocket'
+import type { WebSocketStatus } from '@/api/websocket'
+import { connectionDiagnostic, createConnectionContext, renewalCode, renewalLabels, requiresVerification } from '../connection-diagnostics'
 import { updateAccount } from '@/api/account'
 import { showSuccess, showError, showInfo } from '@/utils'
 import CredentialModal from './CredentialModal.vue'
@@ -16,33 +18,6 @@ import IconRefresh from '@/components/icons/IconRefresh.vue'
 import IconCheck from '@/components/icons/IconCheck.vue'
 import IconAlert from '@/components/icons/IconAlert.vue'
 import IconLink from '@/components/icons/IconLink.vue'
-
-interface ConnectionStatus {
-  xianyuAccountId: number
-  connected: boolean
-  status: string
-  cookieStatus?: number
-  cookieConfigured?: boolean
-  mh5TkConfigured?: boolean
-  websocketTokenConfigured?: boolean
-  cookieText?: string
-  mh5Tk?: string
-  websocketToken?: string
-  tokenExpireTime?: number
-  tokenExpiryKnown?: boolean
-  tokenLastRefreshTime?: number
-  tokenRenewalState?: string
-  tokenRenewalMessage?: string
-  tokenRenewalUpdatedAt?: number
-  tokenRenewalNextRetryAt?: number
-  captchaRequired?: boolean
-  captchaUrl?: string
-  captchaRemoteEnabled?: boolean
-  captchaRemoteUrl?: string
-  captchaRemotePort?: number
-  autoDeliveryOn?: boolean
-  autoReplyOn?: boolean
-}
 
 interface Props {
   accountId: number | null
@@ -61,8 +36,14 @@ const emit = defineEmits<Emits>()
 
 const getErrorMessage = (error: unknown) => error instanceof Error ? error.message : String(error || '未知错误')
 
-const connectionStatus = ref<ConnectionStatus | null>(null)
-const statusLoading = ref(false)
+const connectionStatus = ref<WebSocketStatus | null>(null)
+const checkedAt = ref(0)
+const statusFailed = ref(false)
+const requestPending = ref(false)
+const foregroundLoading = ref(false)
+const actionPending = ref(false)
+const statusLoading = computed(() => foregroundLoading.value || actionPending.value)
+const context = createConnectionContext(() => props.accountId)
 let statusInterval: number | null = null
 
 const showManualUpdateCookieDialog = ref(false)
@@ -76,71 +57,90 @@ watch(() => props.autoConnectOnStartup, (value) => {
 })
 
 const handleAutoConnectChange = async () => {
-  if (!props.accountId) return
-  const previousValue = !autoConnectOnStartup.value
+  const { accountId, current } = context.capture()
+  if (!accountId || actionPending.value) return
+  const enabled = autoConnectOnStartup.value
+  actionPending.value = true
   try {
     const response = await updateAccount({
-      id: props.accountId,
-      autoConnectOnStartup: autoConnectOnStartup.value ? 1 : 0
+      id: accountId,
+      autoConnectOnStartup: enabled ? 1 : 0
     })
     if (response.code !== 0 && response.code !== 200) {
       throw new Error(response.msg || '保存失败')
     }
-    showSuccess(autoConnectOnStartup.value
+    if (!current()) return
+    showSuccess(enabled
       ? '已开启：服务器重启后会自动恢复该账号连接'
       : '已关闭：服务器重启后不会自动连接该账号')
   } catch (error: unknown) {
-    autoConnectOnStartup.value = previousValue
+    if (!current()) return
+    autoConnectOnStartup.value = !enabled
     showError(`保存开机连接设置失败：${getErrorMessage(error)}`)
+  } finally {
+    if (current()) actionPending.value = false
   }
 }
 
 const loadConnectionStatus = async (silent = false) => {
-  if (!props.accountId) return
-  if (!silent) statusLoading.value = true
+  const { accountId, current } = context.request()
+  if (!accountId) return
+  requestPending.value = true
+  foregroundLoading.value = !silent
   try {
-    const response = await getConnectionStatus(props.accountId)
+    const response = await getConnectionStatus(accountId)
+    if (!current()) return
     if (response.code === 0 || response.code === 200) {
-      const status = response.data as ConnectionStatus | undefined
-      if (!status) throw new Error('连接状态数据为空')
+      const status = response.data
+      if (!status || status.xianyuAccountId !== accountId) throw new Error('连接状态账号不匹配')
       connectionStatus.value = status
-      emit('statusChange', props.accountId, status.connected === true)
+      checkedAt.value = Date.now()
+      statusFailed.value = false
+      emit('statusChange', accountId, status.connected === true)
+      return status
     } else {
       throw new Error(response.msg || '获取连接状态失败')
     }
-  } catch (error: unknown) {
-    console.error('加载状态失败:', getErrorMessage(error))
+  } catch {
+    if (current()) statusFailed.value = true
   } finally {
-    statusLoading.value = false
+    if (current()) {
+      requestPending.value = false
+      foregroundLoading.value = false
+    }
   }
 }
 
 const handleStartConnection = async () => {
-  if (!props.accountId) return
-  statusLoading.value = true
+  const { accountId, current } = context.capture()
+  if (!accountId || actionPending.value) return
+  actionPending.value = true
   try {
-    const response = await startConnection(props.accountId)
+    const response = await startConnection(accountId)
+    if (!current()) return
     if (response.code === 0 || response.code === 200) {
-      await loadConnectionStatus()
-      toast.info('1、请勿使用闲鱼网页版进行消息回复，避免触发风控；2、首次运行可能出现短暂掉线或自动刷新失败，请保持服务持续运行后重试。')
+      const status = await loadConnectionStatus()
+      if (current()) toast.info(status?.connected ? '消息连接已建立' : '已发起连接，尚未确认在线')
     } else if (response.code === 1001 && response.data?.needCaptcha) {
       await loadConnectionStatus(true)
+      if (!current()) return
       showCredentialDialog.value = true
       showInfo(response.data?.message || '闲鱼要求网页安全验证，自动刷新与重连已暂停。请在凭证页点击“继续验证并修复”。')
     } else {
       throw new Error(response.msg || '启动连接失败')
     }
   } catch (error: unknown) {
-    if (error !== 'cancel' && error !== 'close') {
+    if (current() && error !== 'cancel' && error !== 'close') {
       showError('启动连接失败: ' + getErrorMessage(error))
     }
   } finally {
-    statusLoading.value = false
+    if (current()) actionPending.value = false
   }
 }
 
 const handleStopConnection = async () => {
-  if (!props.accountId) return
+  const { accountId, current } = context.capture()
+  if (!accountId || actionPending.value) return
   try {
     await showConfirm(
       '断开连接后将无法接收消息和执行自动化流程，确定要断开连接吗？',
@@ -148,9 +148,11 @@ const handleStopConnection = async () => {
     )
   } catch { return }
 
-  statusLoading.value = true
+  if (!current() || actionPending.value) return
+  actionPending.value = true
   try {
-    const response = await stopConnection(props.accountId)
+    const response = await stopConnection(accountId)
+    if (!current()) return
     if (response.code === 0 || response.code === 200) {
       showSuccess('连接已断开')
       await loadConnectionStatus()
@@ -158,9 +160,9 @@ const handleStopConnection = async () => {
       throw new Error(response.msg || '断开连接失败')
     }
   } catch (error: unknown) {
-    showError('断开连接失败: ' + getErrorMessage(error))
+    if (current()) showError('断开连接失败: ' + getErrorMessage(error))
   } finally {
-    statusLoading.value = false
+    if (current()) actionPending.value = false
   }
 }
 
@@ -168,8 +170,7 @@ let verificationWindow: Window | null = null
 let verificationWindowTimer: number | null = null
 let verificationOpenedAt = 0
 
-const isVerificationRequired = () => connectionStatus.value?.captchaRequired === true
-  || connectionStatus.value?.tokenRenewalState === 'VERIFICATION_REQUIRED'
+const verificationRequired = computed(() => requiresVerification(connectionStatus.value))
 
 const clearVerificationReturnWatch = () => {
   window.removeEventListener('focus', handleVerificationWindowFocus)
@@ -236,35 +237,45 @@ const openQRRecovery = (message: string) => {
 }
 
 const handleRepairConnection = async () => {
-  if (!props.accountId || repairingConnection.value) return
-  if (isVerificationRequired()) {
+  const { accountId, current } = context.capture()
+  if (!accountId || actionPending.value) return
+  if (verificationRequired.value && !statusFailed.value) {
     handleOpenSecurityVerification()
     return
   }
   repairingConnection.value = true
-  statusLoading.value = true
+  actionPending.value = true
   try {
-    await loadConnectionStatus(true)
-    if (isVerificationRequired()) {
+    const initial = await loadConnectionStatus(true)
+    if (!current()) return
+    if (!initial) {
+      showError('未取得当前账号的连接状态，请刷新后重试')
+      return
+    }
+    if (requiresVerification(initial)) {
       showInfo('已检测到平台安全验证，请点击“继续验证并修复”打开闲鱼IM')
       return
     }
 
-    const refreshed = await refreshToken(props.accountId)
+    const refreshed = await refreshToken(accountId)
+    if (!current()) return
     if ((refreshed.code !== 0 && refreshed.code !== 200) || !refreshed.data?.wsTokenRefreshed) {
       throw new Error(refreshed.msg || refreshed.data?.message || 'Token自动刷新未完成')
     }
 
-    if (connectionStatus.value?.connected) {
-      const stopped = await stopConnection(props.accountId)
+    if (initial.connected) {
+      const stopped = await stopConnection(accountId)
+      if (!current()) return
       if (stopped.code !== 0 && stopped.code !== 200) {
         throw new Error(stopped.msg || '旧连接停止失败')
       }
     }
 
-    const started = await startConnection(props.accountId)
+    const started = await startConnection(accountId)
+    if (!current()) return
     if (started.code === 1001 && started.data?.needCaptcha) {
       await loadConnectionStatus(true)
+      if (!current()) return
       showInfo(started.data?.message || '平台要求安全验证，请点击“继续验证并修复”')
       return
     }
@@ -272,25 +283,35 @@ const handleRepairConnection = async () => {
       throw new Error(started.msg || '重新连接失败')
     }
 
-    await loadConnectionStatus(true)
-    showSuccess('连接已自动修复，无需其他操作')
+    const updated = await loadConnectionStatus(true)
+    if (!current()) return
+    if (updated?.connected && !requiresVerification(updated)) {
+      showSuccess('消息连接已恢复')
+    } else if (requiresVerification(updated)) {
+      showInfo('平台要求安全验证，请点击“继续验证并修复”')
+    } else {
+      showInfo('已发起重新连接，尚未确认在线，请查看消息连接状态')
+    }
   } catch (error: unknown) {
+    if (!current()) return
     await loadConnectionStatus(true)
-    if (isVerificationRequired()) {
+    if (!current()) return
+    if (verificationRequired.value) {
       showCredentialDialog.value = true
       showInfo('平台要求安全验证，请点击“继续验证并修复”')
     } else {
       openQRRecovery(`自动修复未完成：${getErrorMessage(error)}。请扫码一次，系统将自动恢复连接`)
     }
   } finally {
-    repairingConnection.value = false
-    statusLoading.value = false
+    if (current()) {
+      repairingConnection.value = false
+      actionPending.value = false
+    }
   }
 }
 
 const handleRefresh = async () => {
-  await loadConnectionStatus()
-  showInfo('状态已刷新')
+  if (await loadConnectionStatus()) showInfo('状态已刷新')
 }
 
 const handleManualUpdateCookieSuccess = async () => {
@@ -303,28 +324,54 @@ const handleQRUpdateSuccess = async () => {
 
 const canSyncGoods = computed(() => connectionStatus.value?.cookieStatus === 1)
 const canAutoReply = computed(() => connectionStatus.value?.connected === true)
+const cookieStatusLabel = computed(() => {
+  if (connectionStatus.value?.cookieConfigured === false) return '未配置'
+  switch (connectionStatus.value?.cookieStatus) {
+    case 1: return '有效'
+    case 2: return '已过期'
+    case 3: return '已失效'
+    default: return '未知'
+  }
+})
+const renewalLabel = computed(() => {
+  const code = renewalCode(connectionStatus.value?.tokenRenewalState)
+  return code === 'UNKNOWN' ? '未知' : renewalLabels[code]
+})
+const downloadDiagnostic = () => {
+  const status = connectionStatus.value
+  if (!status || status.xianyuAccountId !== props.accountId) return
+  const diagnostic = connectionDiagnostic(status, checkedAt.value, statusFailed.value)
+  const url = URL.createObjectURL(new Blob([JSON.stringify(diagnostic, null, 2) + '\n'], { type: 'application/json' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `yuzhanggui-connection-${diagnostic.accountId}.json`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 
 watch(() => props.accountId, (newId) => {
+  context.reset()
   clearVerificationReturnWatch()
+  if (statusInterval !== null) clearInterval(statusInterval)
+  statusInterval = null
+  connectionStatus.value = null
+  checkedAt.value = 0
+  requestPending.value = foregroundLoading.value = actionPending.value = statusFailed.value = false
+  showManualUpdateCookieDialog.value = showQRUpdateDialog.value = showCredentialDialog.value = repairingConnection.value = false
+  autoConnectOnStartup.value = props.autoConnectOnStartup !== 0
   if (newId) {
-    loadConnectionStatus()
-    if (statusInterval) clearInterval(statusInterval)
+    void loadConnectionStatus()
     statusInterval = window.setInterval(() => {
-      if (props.accountId) {
-        loadConnectionStatus(true)
-      }
+      if (!requestPending.value && !actionPending.value) void loadConnectionStatus(true)
     }, 10000)
-  } else {
-    connectionStatus.value = null
-    if (statusInterval) {
-      clearInterval(statusInterval)
-      statusInterval = null
-    }
   }
-}, { immediate: true })
+}, { immediate: true, flush: 'sync' })
 
 onBeforeUnmount(() => {
-  if (statusInterval) clearInterval(statusInterval)
+  context.reset()
+  if (statusInterval !== null) clearInterval(statusInterval)
   clearVerificationReturnWatch()
 })
 </script>
@@ -346,7 +393,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="status-card__content">
               <span class="status-card__title">Cookie 状态</span>
-              <span class="status-card__desc">{{ canSyncGoods ? '有效' : '无效' }}</span>
+              <span class="status-card__desc">{{ cookieStatusLabel }}</span>
             </div>
             <button class="btn btn--ghost btn--small" @click="showCredentialDialog = true">
               <IconKey /><span>凭证更新</span>
@@ -358,22 +405,35 @@ onBeforeUnmount(() => {
               <component :is="canAutoReply ? IconCheck : IconAlert" />
             </div>
             <div class="status-card__content">
-              <span class="status-card__title">Websocket 状态</span>
+              <span class="status-card__title">消息连接</span>
               <span class="status-card__desc">{{ canAutoReply ? '已连接' : '未连接' }}</span>
             </div>
             <button
               v-if="connectionStatus.connected === true"
               class="btn btn--stop btn--small"
+              :disabled="statusLoading"
               @click="handleStopConnection"
             >
               <IconStop /><span>断开</span>
             </button>
             <button
-              v-else
+              v-else-if="!verificationRequired"
               class="btn btn--start btn--small"
+              :disabled="statusLoading"
               @click="handleStartConnection"
             >
               <IconPlay /><span>连接</span>
+            </button>
+          </div>
+
+          <div class="status-card" :class="verificationRequired ? 'status-card--danger' : 'status-card--neutral'">
+            <div class="status-card__icon"><IconKey /></div>
+            <div class="status-card__content">
+              <span class="status-card__title">续期与验证</span>
+              <span class="status-card__desc">{{ verificationRequired ? '待人工验证' : renewalLabel }}</span>
+            </div>
+            <button v-if="verificationRequired" class="btn btn--ghost btn--small" @click="showCredentialDialog = true">
+              <span>查看验证指引</span>
             </button>
           </div>
 
@@ -412,12 +472,17 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="action-bar">
-          <button class="btn btn--ghost btn--small" @click="handleRefresh" :disabled="statusLoading">
-            <IconRefresh /><span>刷新状态</span>
-          </button>
-        </div>
-
+      </div>
+      <p v-if="statusFailed" role="status">
+        {{ checkedAt ? '状态刷新失败，下方导出的是上次成功读取的状态。' : '暂未取得该账号的连接状态。' }}
+      </p>
+      <div class="action-bar">
+        <button class="btn btn--ghost btn--small" @click="handleRefresh" :disabled="statusLoading">
+          <IconRefresh /><span>刷新状态</span>
+        </button>
+        <button v-if="connectionStatus" class="btn btn--ghost btn--small" @click="downloadDiagnostic">
+          下载脱敏诊断
+        </button>
       </div>
     </div>
 

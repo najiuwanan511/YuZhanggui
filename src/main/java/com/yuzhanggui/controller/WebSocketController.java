@@ -444,7 +444,15 @@ public class WebSocketController {
             respDTO.setTokenRenewalMessage(renewalStatus.message());
             respDTO.setTokenRenewalUpdatedAt(renewalStatus.updatedAt());
             respDTO.setTokenRenewalNextRetryAt(renewalStatus.nextRetryAt());
-            respDTO.setCaptchaRequired(webSocketTokenService.isCaptchaPending(reqDTO.getXianyuAccountId()));
+            boolean captchaPending = webSocketTokenService.isCaptchaPending(reqDTO.getXianyuAccountId());
+            if (!captchaPending) {
+                // A verification hold is persisted even though challenge URLs and renewal state are in memory.
+                XianyuAccount account = applicationContext
+                        .getBean(com.yuzhanggui.mapper.XianyuAccountMapper.class)
+                        .selectById(reqDTO.getXianyuAccountId());
+                captchaPending = account != null && Integer.valueOf(-2).equals(account.getStatus());
+            }
+            respDTO.setCaptchaRequired(captchaPending);
             respDTO.setCaptchaUrl(webSocketTokenService.getCaptchaUrl(reqDTO.getXianyuAccountId()));
             respDTO.setCaptchaRemoteEnabled(captchaRemoteEnabled);
             respDTO.setCaptchaRemoteUrl(captchaRemoteUrl);

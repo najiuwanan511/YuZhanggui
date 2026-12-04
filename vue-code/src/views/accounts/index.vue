@@ -148,6 +148,7 @@ void loadAccounts();
         </header>
         <div class="accounts__connection-body">
           <ConnectionDetail
+            :key="selectedConnectionAccount.id"
             :account-id="selectedConnectionAccount.id"
             :account-name="selectedConnectionAccount.accountNote || selectedConnectionAccount.unb"
             :account-unb="selectedConnectionAccount.unb"

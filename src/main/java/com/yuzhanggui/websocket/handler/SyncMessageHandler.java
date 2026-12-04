@@ -1,7 +1,6 @@
 package com.yuzhanggui.websocket.handler;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.yuzhanggui.config.WebSocketConfig;
 import com.yuzhanggui.entity.XianyuChatMessage;
 import com.yuzhanggui.event.chatMessageEvent.ChatMessageData;
 import com.yuzhanggui.event.chatMessageEvent.ChatMessageReceivedEvent;
@@ -40,9 +39,6 @@ public class SyncMessageHandler extends AbstractLwpHandler {
     @Autowired
     private GoodsInfoService goodsInfoService;
     
-    @Autowired
-    private WebSocketConfig webSocketConfig;
-    
     private final ObjectMapper objectMapper = new ObjectMapper();
     
     @Override
@@ -79,7 +75,7 @@ public class SyncMessageHandler extends AbstractLwpHandler {
             return params;
             
         } catch (Exception e) {
-            log.error("【账号{}】解析同步包参数失败", accountId, e);
+            log.error("【账号{}】解析同步包参数失败: errorType={}", accountId, e.getClass().getSimpleName());
             return null;
         }
     }
@@ -92,7 +88,7 @@ public class SyncMessageHandler extends AbstractLwpHandler {
         // 获取lwp字段
         String lwp = getString(messageData, "lwp");
         
-        log.info("【账号{}】收到闲鱼原始消息: lwp={}, messageCount={}", accountId, lwp, syncParams.getMessageCount());
+        log.debug("【账号{}】收到同步消息包: messageCount={}", accountId, syncParams.getMessageCount());
         
         // 处理每条加密消息
         for (int i = 0; i < syncParams.getDataList().size(); i++) {
@@ -109,19 +105,11 @@ public class SyncMessageHandler extends AbstractLwpHandler {
                 continue;
             }
             
-            log.info("【账号{}】加密消息[{}]: {}", accountId, i, encryptedData);
             
             // 解密消息
             String decryptedData = MessageDecryptUtils.decrypt(encryptedData);
             if (decryptedData != null) {
-                log.info("【账号{}】解密消息[{}]: {}", accountId, i, decryptedData);
                 decryptedMessages.add(decryptedData);
-                
-                // 打印解密后的原始消息（根据配置开关）
-                if (webSocketConfig.isPrintRawMessage()) {
-                    log.info("【账号{}】📝 解密后的原始消息[{}]:\n{}", 
-                            accountId, i, formatJson(decryptedData));
-                }
                 
                 // 解析并发布事件
                 parseAndPublishEvent(accountId, decryptedData, lwp);
@@ -208,11 +196,9 @@ public class SyncMessageHandler extends AbstractLwpHandler {
                             Integer contentType = extractInteger(contentMap, "contentType");
                             message.setContentType(contentType);
                             
-                            log.info("【账号{}】提取contentType: contentType={}, field635={}", 
-                                    accountId, contentType, field635.length() > 200 ? field635.substring(0, 200) + "..." : field635);
+                            log.debug("【账号{}】提取消息类型: contentType={}", accountId, contentType);
                         } catch (Exception e) {
-                            log.warn("【账号{}】解析contentType失败: field635={}, error={}", 
-                                    accountId, field635.length() > 100 ? field635.substring(0, 100) + "..." : field635, e.getMessage());
+                            log.warn("【账号{}】解析消息类型失败: errorType={}", accountId, e.getClass().getSimpleName());
                         }
                     } else {
                         log.debug("【账号{}】字段1.6.3.5为空，无法提取contentType", accountId);
@@ -257,7 +243,7 @@ public class SyncMessageHandler extends AbstractLwpHandler {
             publishChatMessageReceivedEvent(message);
             
         } catch (Exception e) {
-            log.error("【账号{}】解析消息异常: lwp={}, error={}", accountId, lwp, e.getMessage(), e);
+            log.error("【账号{}】解析消息异常: errorType={}", accountId, e.getClass().getSimpleName());
         }
     }
     
@@ -274,18 +260,14 @@ public class SyncMessageHandler extends AbstractLwpHandler {
             String orderId = extractOrderIdFromMessage(message.getCompleteMsg());
             messageData.setOrderId(orderId);
             
-            log.info("【账号{}】准备发布聊天事件: pnmId={}, contentType={}, contentLength={}, xyGoodsId={}, sId={}, orderId={}",
-                    message.getXianyuAccountId(), message.getPnmId(), message.getContentType(),
-                    message.getMsgContent() == null ? 0 : message.getMsgContent().length(), message.getXyGoodsId(), message.getSId(), orderId);
-            
             ChatMessageReceivedEvent event = new ChatMessageReceivedEvent(this, messageData);
             eventPublisher.publishEvent(event);
             
-            log.info("【账号{}】ChatMessageReceivedEvent事件已发布: pnmId={}, orderId={}", 
-                    message.getXianyuAccountId(), message.getPnmId(), orderId);
+            log.debug("【账号{}】聊天事件已发布: contentType={}, hasOrder={}",
+                    message.getXianyuAccountId(), message.getContentType(), orderId != null);
         } catch (Exception e) {
-            log.error("【账号{}】发布消息接收事件失败: pnmId={}", 
-                    message.getXianyuAccountId(), message.getPnmId(), e);
+            log.error("【账号{}】发布消息接收事件失败: errorType={}",
+                    message.getXianyuAccountId(), e.getClass().getSimpleName());
         }
     }
     
@@ -333,7 +315,7 @@ public class SyncMessageHandler extends AbstractLwpHandler {
                                 }
                                 
                             } catch (Exception e) {
-                                log.warn("⚠️ 解析字段1.6.3.5的JSON失败", e);
+                                log.warn("⚠️ 解析字段1.6.3.5的JSON失败: errorType={}", e.getClass().getSimpleName());
                             }
                         } else {
                             log.debug("⚠️ 字段1.6.3.5不是字符串类型");
@@ -350,7 +332,7 @@ public class SyncMessageHandler extends AbstractLwpHandler {
             
             return null;
         } catch (Exception e) {
-            log.error("❌ 提取订单ID失败", e);
+            log.error("❌ 提取订单ID失败: errorType={}", e.getClass().getSimpleName());
             return null;
         }
     }
@@ -383,7 +365,7 @@ public class SyncMessageHandler extends AbstractLwpHandler {
                 }
             }
         } catch (Exception e) {
-            log.debug("从dxCard提取订单ID失败: {}", e.getMessage());
+            log.debug("从dxCard提取订单ID失败: errorType={}", e.getClass().getSimpleName());
         }
         return null;
     }
@@ -422,7 +404,7 @@ public class SyncMessageHandler extends AbstractLwpHandler {
                 }
             }
         } catch (Exception e) {
-            log.debug("从dynamicOperation提取订单ID失败: {}", e.getMessage());
+            log.debug("从dynamicOperation提取订单ID失败: errorType={}", e.getClass().getSimpleName());
         }
         return null;
     }
@@ -452,7 +434,6 @@ public class SyncMessageHandler extends AbstractLwpHandler {
                     orderId = url.substring(startIndex, endIndex);
                 }
                 
-                log.info("✅ 成功提取订单ID: orderId={}", orderId);
                 return orderId;
             }
             
@@ -469,29 +450,15 @@ public class SyncMessageHandler extends AbstractLwpHandler {
                     orderId = url.substring(startIndex, endIndex);
                 }
                 
-                log.info("✅ 成功提取订单ID: id={}", orderId);
                 return orderId;
             }
             
-            log.warn("⚠️ URL中未找到orderId或id参数: {}", url);
+            log.debug("消息链接未包含订单编号");
             return null;
             
         } catch (Exception e) {
-            log.error("❌ 从URL提取订单ID失败: {}", url, e);
+            log.warn("从消息链接提取订单编号失败: errorType={}", e.getClass().getSimpleName());
             return null;
-        }
-    }
-    
-    /**
-     * 格式化JSON字符串（美化输出）
-     */
-    private String formatJson(String json) {
-        try {
-            Object obj = objectMapper.readValue(json, Object.class);
-            return objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(obj);
-        } catch (Exception e) {
-            // 如果格式化失败，返回原始字符串
-            return json;
         }
     }
     

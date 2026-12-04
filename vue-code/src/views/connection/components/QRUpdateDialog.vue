@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { generateQRCode, getQRCodeStatus, getQRCodeCookies } from '@/api/qrlogin'
 import { showSuccess, showError } from '@/utils'
 import type { QRLoginSession } from '@/types'
@@ -115,7 +115,7 @@ const startPolling = (currentGeneration: number, currentSessionId: string) => {
           case 'confirmed':
             statusText.value = '登录成功！正在更新Cookie和Token...'
             stopPolling()
-            await handleLoginSuccess()
+            await handleLoginSuccess(currentGeneration, currentSessionId)
             break
           case 'expired':
             statusText.value = '二维码已过期'
@@ -155,10 +155,11 @@ const stopPolling = () => {
   pollRequestPending = false
 }
 
-const handleLoginSuccess = async () => {
+const handleLoginSuccess = async (currentGeneration: number, currentSessionId: string) => {
   try {
     // 1. 获取Cookie
-    const cookieRes = await getQRCodeCookies(sessionId.value)
+    const cookieRes = await getQRCodeCookies(currentSessionId)
+    if (currentGeneration !== generationId || !props.modelValue) return
     if (cookieRes.code !== 0 && cookieRes.code !== 200) {
       showError(cookieRes.msg || '获取Cookie失败')
       handleClose()
@@ -181,11 +182,17 @@ const handleLoginSuccess = async () => {
     handleClose()
 
   } catch (error: any) {
+    if (currentGeneration !== generationId || !props.modelValue) return
     console.error('更新失败:', error)
     showError(error.message || '更新失败')
     handleClose()
   }
 }
+
+onBeforeUnmount(() => {
+  generationId++
+  stopPolling()
+})
 
 const handleClose = () => {
   stopPolling()

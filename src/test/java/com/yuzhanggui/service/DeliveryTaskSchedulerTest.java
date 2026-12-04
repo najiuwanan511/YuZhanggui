@@ -7,15 +7,21 @@ import com.yuzhanggui.mapper.XianyuGoodsOrderMapper;
 import com.yuzhanggui.mapper.XianyuKamiItemMapper;
 import com.yuzhanggui.service.impl.AutoDeliveryServiceImpl;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -23,6 +29,78 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class DeliveryTaskSchedulerTest {
+
+    private enum TimeoutAt { BEFORE_SEND, AFTER_SEND_EXCEPTION, UNCERTAIN_RESULT }
+
+    @ParameterizedTest
+    @EnumSource(TimeoutAt.class)
+    void timesOutWithoutResendingOnceExternalDeliveryMayHaveStarted(TimeoutAt timeoutAt) {
+        long taskId = 23L;
+        long accountId = 8L;
+        DeliveryTaskService tasks = mock(DeliveryTaskService.class);
+        AutoDeliveryService delivery = mock(AutoDeliveryService.class);
+        XianyuGoodsOrderMapper orders = mock(XianyuGoodsOrderMapper.class);
+        XianyuAccountMapper accounts = mock(XianyuAccountMapper.class);
+        TaskScheduler timer = mock(TaskScheduler.class);
+        ScheduledFuture<?> renewal = mock(ScheduledFuture.class);
+        DeliveryTaskScheduler scheduler = new DeliveryTaskScheduler(
+                tasks, delivery, orders, mock(XianyuKamiItemMapper.class), accounts,
+                mock(OrderService.class), mock(PendingOrderPollService.class), mock(WebSocketService.class),
+                Runnable::run, timer, mock(AutomationScheduleService.class), mock(BuyerBlacklistService.class));
+        ReflectionTestUtils.setField(scheduler, "leaseSeconds", 120);
+        String workerId = (String) ReflectionTestUtils.getField(scheduler, "workerId");
+
+        XianyuAccount account = new XianyuAccount();
+        account.setStatus(1);
+        when(accounts.selectById(accountId)).thenReturn(account);
+        doReturn(renewal).when(timer).scheduleAtFixedRate(any(Runnable.class), any(Duration.class));
+        XianyuGoodsOrder task = new XianyuGoodsOrder();
+        task.setId(taskId);
+        task.setXianyuAccountId(accountId);
+        task.setOrderId("order-timeout");
+        task.setSid("buyer@goofish");
+        task.setXyGoodsId("goods-timeout");
+        XianyuGoodsOrder stored = new XianyuGoodsOrder();
+        when(orders.selectById(taskId)).thenReturn(stored);
+        if (timeoutAt != TimeoutAt.BEFORE_SEND) {
+            when(tasks.isLeaseActive(taskId, workerId)).thenReturn(true);
+            when(tasks.beginExternalAttempt(taskId, workerId)).thenAnswer(invocation -> {
+                stored.setLastErrorCode("EXTERNAL_SEND_STARTED");
+                return true;
+            });
+        }
+
+        String uncertainReason = AutoDeliveryServiceImpl.PARTIAL_DELIVERY_REVIEW_PREFIX + "等待平台回执超时";
+        doAnswer(invocation -> {
+            if (timeoutAt != TimeoutAt.BEFORE_SEND) {
+                BooleanSupplier beginExternalAttempt = invocation.getArgument(8);
+                assertTrue(beginExternalAttempt.getAsBoolean());
+            }
+            if (timeoutAt == TimeoutAt.UNCERTAIN_RESULT) {
+                stored.setState(-1);
+                stored.setFailReason(uncertainReason);
+                return null;
+            }
+            throw new TimeoutException("等待超时");
+        }).when(delivery).executeDelivery(eq(taskId), eq(accountId), eq("goods-timeout"),
+                eq("buyer@goofish"), eq("order-timeout"), eq(null), eq(false),
+                any(BooleanSupplier.class), any(BooleanSupplier.class));
+
+        ReflectionTestUtils.invokeMethod(scheduler, "executeTask", task);
+
+        verify(tasks, never()).complete(taskId, workerId);
+        if (timeoutAt == TimeoutAt.BEFORE_SEND) {
+            verify(tasks, never()).beginExternalAttempt(taskId, workerId);
+            verify(tasks, never()).markReviewRequired(eq(taskId), eq(workerId), any());
+            verify(tasks).retryOrFail(taskId, workerId, "等待超时");
+        } else {
+            verify(tasks).beginExternalAttempt(taskId, workerId);
+            verify(tasks, never()).retryOrFail(eq(taskId), eq(workerId), any());
+            verify(tasks).markReviewRequired(taskId, workerId, timeoutAt == TimeoutAt.UNCERTAIN_RESULT
+                    ? uncertainReason : "外部发送开始后本地状态提交失败，结果需要人工核对");
+        }
+        verify(renewal).cancel(false);
+    }
 
     @Test
     void routesBuyerVerificationFailuresToTheDeferredQueue() {
