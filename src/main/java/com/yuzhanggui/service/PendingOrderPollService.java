@@ -8,6 +8,8 @@ import com.yuzhanggui.mapper.XianyuGoodsConfigMapper;
 import com.yuzhanggui.mapper.XianyuChatMessageMapper;
 import com.yuzhanggui.mapper.XianyuGoodsOrderMapper;
 import com.yuzhanggui.service.delivery.SkuResolver;
+import com.yuzhanggui.service.delivery.DeliveryTradeChecks;
+import static com.yuzhanggui.service.delivery.DeliveryTradeChecks.isSelfPickupOrder;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -69,6 +71,28 @@ public class PendingOrderPollService {
     @Autowired
     private SkuResolver skuResolver;
 
+    /** A live seller row can shorten the wait, never authorize a send or create a task. */
+    public void advanceWaitingVerifications(Long accountId, List<Map<String, Object>> rows) {
+        Map<String, Map<String, Object>> unique = new LinkedHashMap<>();
+        for (var row : rows) {
+            if (row == null) continue;
+            String orderId = stringValue(commonDataOf(row).get("orderId"));
+            if (isBlank(orderId)) continue;
+            // Conflicting duplicate rows (e.g. one says refunded) must not trigger an early retry.
+            unique.put(orderId, unique.containsKey(orderId) ? null : row);
+        }
+        unique.forEach((orderId, row) -> {
+            if (row == null || !(row.get("buyerInfoVO") instanceof Map<?, ?> buyer)) return;
+            var common = commonDataOf(row);
+            String itemId = stringValue(common.get("itemId"));
+            String buyerId = firstNonBlank(stringValue(buyer.get("userId")), stringValue(buyer.get("buyerId")));
+            if (isBlank(itemId) || isBlank(buyerId) || !DeliveryTradeChecks.isPending(row, common)) return;
+            if (orderMapper.advanceVerification(accountId, orderId, itemId, buyerId) == 1) {
+                log.info("【账号{}】待发货列表匹配，原任务提前重新核验: orderId={}", accountId, orderId);
+            }
+        });
+    }
+
     @SuppressWarnings("unchecked")
     public void syncOrdersToDb(Long accountId, List<Map<String, Object>> pendingOrders) {
         for (Map<String, Object> order : pendingOrders) {
@@ -77,7 +101,7 @@ public class PendingOrderPollService {
                 if (!(commonDataObj instanceof Map)) continue;
                 Map<String, Object> commonData = (Map<String, Object>) commonDataObj;
 
-                String orderId = (String) commonData.get("orderId");
+                String orderId = stringValue(commonData.get("orderId"));
                 if (orderId == null) continue;
 
                 XianyuGoodsOrder existing = orderMapper.selectByAccountIdAndOrderId(accountId, orderId);
@@ -94,7 +118,8 @@ public class PendingOrderPollService {
                             || isSelfPickupOrder(order);
                     if (selfPickup) {
                         orderMapper.markAsSelfPickup(existing.getId());
-                    } else if (Integer.valueOf(0).equals(existing.getState())
+                    } else if (!DeliveryTradeChecks.blocksAutomaticDelivery(order, commonData)
+                            && Integer.valueOf(0).equals(existing.getState())
                             && DeliveryStatus.SKIPPED.name().equals(existing.getDeliveryStatus())
                             && isAutoDeliveryEnabled(accountId, itemId)) {
                         deliveryTaskService.requeue(existing.getId());
@@ -104,11 +129,12 @@ public class PendingOrderPollService {
                 }
 
                 XianyuGoodsOrder record = buildOrderRecord(accountId, order);
-                String itemId = (String) commonData.get("itemId");
+                String itemId = stringValue(commonData.get("itemId"));
                 if (isSelfPickupOrder(order)) {
                     markAsSelfPickup(record);
                     orderMapper.insert(record);
-                } else if (isAutoDeliveryEnabled(accountId, itemId)) {
+                } else if (!DeliveryTradeChecks.blocksAutomaticDelivery(order, commonData)
+                        && isAutoDeliveryEnabled(accountId, itemId)) {
                     deliveryTaskService.discover(record, DeliveryChannel.HTTP_API);
                 } else {
                     record.setDeliveryStatus(DeliveryStatus.SKIPPED.name());
@@ -298,7 +324,7 @@ public class PendingOrderPollService {
     private Map<String, Object> toSelfPickupHistoryOrder(XianyuChatMessage message) {
         String source = String.valueOf(message.getMsgContent()) + "\n" + String.valueOf(message.getCompleteMsg());
         Object payload = parseMessagePayload(message.getCompleteMsg());
-        if (!containsSelfPickupMarker(payload, false) && !containsSelfPickupText(source)) {
+        if (!isSelfPickupOrder(payload) && !containsSelfPickupText(source)) {
             return null;
         }
 
@@ -592,63 +618,6 @@ public class PendingOrderPollService {
         record.setConfirmState(0);
     }
 
-    private boolean isSelfPickupOrder(Map<String, Object> order) {
-        return containsSelfPickupMarker(order, false);
-    }
-
-    private boolean containsSelfPickupMarker(Object value, boolean deliveryContext) {
-        if (value instanceof Map<?, ?> map) {
-            for (Map.Entry<?, ?> entry : map.entrySet()) {
-                String key = entry.getKey() == null ? "" : String.valueOf(entry.getKey()).toLowerCase();
-                if (isSelfPickupFlagKey(key) && isTruthy(entry.getValue())) {
-                    return true;
-                }
-                boolean nextDeliveryContext = deliveryContext
-                        || key.contains("delivery") || key.contains("logistic") || key.contains("shipping")
-                        || key.contains("pickup") || key.contains("fulfill") || key.contains("fee");
-                if (containsSelfPickupMarker(entry.getValue(), nextDeliveryContext)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (value instanceof Iterable<?> values) {
-            for (Object item : values) {
-                if (containsSelfPickupMarker(item, deliveryContext)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (!deliveryContext || value == null) {
-            return false;
-        }
-        String text = String.valueOf(value).toUpperCase();
-        return text.contains("SELF_PICKUP") || text.contains("PICKUP")
-                || text.contains("自提") || text.contains("自取");
-    }
-
-    private boolean isSelfPickupFlagKey(String key) {
-        return key.contains("onlytakeself") || key.contains("onlyselftake")
-                || key.contains("selfpickup") || key.contains("pickuponly");
-    }
-
-    private boolean isTruthy(Object value) {
-        if (value instanceof Boolean bool) {
-            return bool;
-        }
-        if (value instanceof Number number) {
-            return number.intValue() != 0;
-        }
-        if (value == null) {
-            return false;
-        }
-        String text = String.valueOf(value).trim().toUpperCase();
-        return "TRUE".equals(text) || "1".equals(text) || "YES".equals(text)
-                || "Y".equals(text) || text.contains("SELF_PICKUP") || text.contains("PICKUP")
-                || text.contains("自提") || text.contains("自取");
-    }
-
     private void applyTradeStatus(XianyuGoodsOrder record, Map<String, Object> commonData,
                                   String forcedStatus, String forcedText) {
         if (forcedStatus != null && !forcedStatus.isBlank()) {
@@ -731,7 +700,7 @@ public class PendingOrderPollService {
         if (buyerInfoObj instanceof Map) {
             Map<String, Object> buyerInfo = (Map<String, Object>) buyerInfoObj;
             buyerNick = (String) buyerInfo.get("userNick");
-            buyerUserId = (String) buyerInfo.get("userId");
+            buyerUserId = stringValue(buyerInfo.get("userId"));
             if (buyerUserId == null || buyerUserId.isBlank()) {
                 buyerUserId = stringValue(buyerInfo.get("buyerId"));
             }

@@ -32,6 +32,50 @@ class BuyerVerificationRecoverySqlTest {
             assertEquals(1, db.createStatement().executeUpdate(skip));
         }
     }
+    @Test
+    void onlyOneMatchingActiveUnsentOrderCanBeAdvancedOnce() throws Exception {
+        try (var db = database(); var sql = db.createStatement()) {
+            sql.execute("CREATE TABLE xianyu_account (id BIGINT PRIMARY KEY, status INT)");
+            sql.execute("INSERT INTO xianyu_account VALUES (7,1),(8,1)");
+            for (String column : new String[]{"order_id", "xy_goods_id", "buyer_user_id", "consign_time", "confirm_task_status"}) {
+                sql.execute("ALTER TABLE xianyu_goods_order ADD " + column + " VARCHAR(80)");
+            }
+            String exists = String.join(" ", XianyuGoodsOrderMapper.class.getMethod("hasWaitingVerification", Long.class)
+                    .getAnnotation(Select.class).value()).replace("#{accountId}", "7");
+            String advance = String.join(" ", XianyuGoodsOrderMapper.class.getMethod("advanceVerification",
+                    Long.class, String.class, String.class, String.class).getAnnotation(Update.class).value())
+                    .replace("#{accountId}", "7").replace("#{orderId}", "'o'").replace("#{itemId}", "'g'")
+                    .replace("#{buyerId}", "'b'");
+            String insert = "INSERT INTO xianyu_goods_order (id, order_id, xy_goods_id, buyer_user_id, delivery_status, "
+                    + "last_error_code, delivery_channel, next_retry_time) VALUES (1,'o','g','b','RETRY_WAIT',"
+                    + "'BUYER_VERIFICATION_PENDING','WEBSOCKET',DATEADD('MINUTE',30,NOW(3)))";
+            for (String change : new String[]{"xianyu_account_id=8", "order_id='other'", "xy_goods_id='other'",
+                    "buyer_user_id='other'", "delivery_status='PROCESSING'", "delivery_status='REVIEW_REQUIRED'",
+                    "delivery_channel='PICKUP'", "delivery_channel='HISTORY_SYNC'", "content='sent'",
+                    "trade_status='REFUNDING'", "trade_status='SHIPPED'", "trade_status='CLOSED'", "delivered_quantity=1",
+                    "state=1", "confirm_state=1", "consign_time='sent'", "confirm_task_status='PROCESSING'",
+                    "last_error_code='EXTERNAL_SEND_STARTED'", "lease_owner='worker'"}) {
+                sql.execute(insert);
+                sql.executeUpdate("UPDATE xianyu_goods_order SET " + change);
+                assertEquals(0, sql.executeUpdate(advance), change);
+                sql.executeUpdate("DELETE FROM xianyu_goods_order");
+            }
+            sql.execute(insert);
+            sql.execute("UPDATE xianyu_account SET status=-2 WHERE id=7");
+            assertEquals(0, sql.executeUpdate(advance));
+            sql.execute("UPDATE xianyu_account SET status=1 WHERE id=7");
+            try (var rs = sql.executeQuery(exists)) { assertTrue(rs.next()); assertTrue(rs.getBoolean(1)); }
+            assertEquals(1, sql.executeUpdate(advance));
+            assertEquals(0, sql.executeUpdate(advance));
+            try (var rs = sql.executeQuery(exists)) { assertTrue(rs.next()); assertFalse(rs.getBoolean(1)); }
+            try (var rs = sql.executeQuery("SELECT * FROM xianyu_goods_order")) {
+                assertTrue(rs.next());
+                assertEquals("PENDING", rs.getString("delivery_status"));
+                assertEquals(3, rs.getInt("attempt_count"));
+            }
+        }
+    }
+
     private Connection database() throws Exception {
         var db = DriverManager.getConnection("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL");
         db.createStatement().execute("""

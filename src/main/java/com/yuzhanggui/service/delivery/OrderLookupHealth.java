@@ -21,6 +21,7 @@ public class OrderLookupHealth {
         PLATFORM_ERROR("闲鱼未返回可用的订单详情"),
         INCOMPLETE_RESPONSE("订单详情返回不完整"),
         ORDER_MISMATCH("平台返回的订单编号不一致，已停止发送"),
+        ITEM_MISMATCH("订单商品与发货任务不一致，已停止发送"),
         BUYER_MISSING("订单缺少可核对的买家身份"),
         BUYER_MISMATCH("订单买家与原发货任务不一致，已停止发送"),
         UNKNOWN("订单详情暂时无法核验");

@@ -49,6 +49,7 @@ public class SystemUpdateService {
             "REQUESTED", "CHECKING", "DOWNLOADING", "VERIFYING", "DRAINING",
             "INSTALLING", "RESTARTING", "HEALTH_CHECKING");
     private static final Duration UPDATE_STALE_TIMEOUT = Duration.ofMinutes(30);
+    private static final String UPDATE_USER_AGENT = "YuZhanggui-Update-Checker";
 
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
@@ -329,7 +330,6 @@ public class SystemUpdateService {
                     .uri(URI.create(compareUrl))
                     .timeout(Duration.ofSeconds(10))
                     .header("Accept", "application/vnd.github+json")
-                    .header("User-Agent", "鱼掌柜-Update-Checker")
                     .GET()
                     .build();
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
@@ -417,7 +417,6 @@ public class SystemUpdateService {
                     .uri(URI.create(releasesUrl))
                     .timeout(Duration.ofSeconds(8))
                     .header("Accept", "application/vnd.github+json")
-                    .header("User-Agent", "鱼掌柜-Update-Checker")
                     .GET()
                     .build();
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
@@ -461,11 +460,10 @@ public class SystemUpdateService {
                                                    SystemUpdateStatusRespDTO status) {
         try {
             URI latestUri = URI.create("https://github.com/" + normalizedRepository + "/releases/latest");
-            HttpRequest request = HttpRequest.newBuilder()
+            HttpRequest request = githubRequestBuilder()
                     .uri(latestUri)
                     .timeout(Duration.ofSeconds(12))
                     .header("Accept", "text/html")
-                    .header("User-Agent", "鱼掌柜-Update-Checker")
                     .GET()
                     .build();
             HttpResponse<Void> response = httpClient.send(request, HttpResponse.BodyHandlers.discarding());
@@ -496,11 +494,15 @@ public class SystemUpdateService {
     }
 
     private HttpRequest.Builder githubApiRequestBuilder() {
-        HttpRequest.Builder builder = HttpRequest.newBuilder();
+        HttpRequest.Builder builder = githubRequestBuilder();
         if (githubToken != null && !githubToken.isBlank()) {
             builder.header("Authorization", "Bearer " + githubToken.trim());
         }
         return builder;
+    }
+
+    private static HttpRequest.Builder githubRequestBuilder() {
+        return HttpRequest.newBuilder().header("User-Agent", UPDATE_USER_AGENT);
     }
 
     /**
@@ -523,7 +525,6 @@ public class SystemUpdateService {
                     .uri(URI.create(releasesUrl))
                     .timeout(Duration.ofSeconds(8))
                     .header("Accept", "application/vnd.github+json")
-                    .header("User-Agent", "鱼掌柜-Update-Checker")
                     .GET()
                     .build();
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());

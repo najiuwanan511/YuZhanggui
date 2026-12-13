@@ -1148,6 +1148,7 @@ public class WebSocketServiceImpl implements WebSocketService {
         }
     }
 
+    @Override
     public void completePendingResponse(Long accountId, String mid, int code) {
         XianyuWebSocketClient client = webSocketClients.get(accountId);
         if (client != null) {

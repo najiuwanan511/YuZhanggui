@@ -55,6 +55,8 @@ public class OrderDTO {
     private String deliveryChannel;
 
     private String lastErrorMessage;
+    private String lastErrorCode;
+    private String nextRetryTime;
 
     private String tradeStatus;
 

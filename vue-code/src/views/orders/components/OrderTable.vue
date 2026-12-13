@@ -3,7 +3,7 @@ import { ref, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { formatTime } from '@/utils'
 import { showSuccess, showError, showInfo } from '@/utils'
-import { getOrderDetail, getOrderTimeline, type OrderTimelineEvent } from '@/api/order'
+import { getOrderDetail, getOrderTimeline, recheckDelivery, type OrderTimelineEvent } from '@/api/order'
 import { getOrderAutomationAvailableActions, retryOrderAutomation, type AutomationAction, type OrderAutomationAvailableActions } from '@/api/order-automation'
 import type { DeliveryRecordItem } from '../useOrderManager'
 
@@ -291,6 +291,30 @@ const runCompensation = async (order: DeliveryRecordItem, action: AutomationActi
   }
 }
 
+const rechecking = ref(false)
+const canRecheck = (order: DeliveryRecordItem) =>
+  order.deliveryStatus === 'RETRY_WAIT' && order.lastErrorCode === 'BUYER_VERIFICATION_PENDING'
+  && order.state === 0 && !order.content && !order.blacklisted && !order.confirmState
+  && (!order.consignTime || order.consignTime === '0') && !!order.buyerUserId && !!order.xyGoodsId
+  && ['WEBSOCKET', 'HTTP_API'].includes(order.deliveryChannel || '')
+  && ['', 'PENDING_SHIPMENT'].includes(order.tradeStatus || '') && !!order.xianyuAccountId && !!order.orderId
+
+const recheck = async (order: DeliveryRecordItem) => {
+  if (!canRecheck(order) || !order.xianyuAccountId || !order.orderId || rechecking.value) return
+  if (!window.confirm(`立即重新核验订单 ${order.orderId}？核验通过后将按原规则自动发货。如果已手动发货，请取消。`)) return
+  rechecking.value = true
+  try {
+    const response = await recheckDelivery({ xianyuAccountId: order.xianyuAccountId, orderId: order.orderId })
+    if (response.code !== 0 && response.code !== 200) throw new Error(response.msg || '未安排核验')
+    showSuccess(response.data || '已安排核验')
+  } catch (error: any) {
+    if (!error.messageShown) showError(error.message || '请刷新后核对订单状态')
+  } finally {
+    rechecking.value = false
+    emit('refresh')
+  }
+}
+
 const ruleDeliveryReason = (order: DeliveryRecordItem) => {
   if (order.blacklisted) return order.blacklistReason || '黑名单买家禁止手动发货'
   if (isSelfPickup(order)) return '自提订单不需要物流或虚拟发货'
@@ -479,6 +503,7 @@ const getRedFlowerPresentation = (order: DeliveryRecordItem): StatusPresentation
           <Transition name="action-menu">
             <div v-if="openedActionMenuKey === orderKey(order)" class="order-action-menu order-action-menu--mobile" role="menu">
               <button type="button" role="menuitem" :disabled="!order.orderId" @click="runMenuAction($event, () => emit('copySid', order.orderId || ''))"><IconCopy /> 复制订单 ID</button>
+              <button v-if="canRecheck(order)" type="button" role="menuitem" :disabled="rechecking" @click="runMenuAction($event, () => recheck(order))"><IconClock /> 立即重新核验</button>
               <button type="button" role="menuitem" :disabled="!canRuleDelivery(order)" :title="ruleDeliveryReason(order)" @click="runMenuAction($event, () => emit('ruleDelivery', order))"><IconTruck /> {{ order.manualDelivering ? '发货中' : '手动发货' }}</button>
               <button type="button" role="menuitem" :disabled="!canConfirmShipment(order)" :title="confirmShipmentReason(order)" @click="runMenuAction($event, () => emit('confirmShipment', order))"><IconTruck /> {{ order.confirming ? '处理中' : '确认发货' }}</button>
               <div class="order-action-menu__divider"></div>
@@ -584,6 +609,7 @@ const getRedFlowerPresentation = (order: DeliveryRecordItem): StatusPresentation
                 <Transition name="action-menu">
                   <div v-if="openedActionMenuKey === orderKey(order)" class="order-action-menu" role="menu">
                     <button type="button" role="menuitem" :disabled="!order.orderId" @click="runMenuAction($event, () => emit('copySid', order.orderId || ''))"><IconCopy /> 复制订单 ID</button>
+                    <button v-if="canRecheck(order)" type="button" role="menuitem" :disabled="rechecking" @click="runMenuAction($event, () => recheck(order))"><IconClock /> 立即重新核验</button>
                     <button type="button" role="menuitem" :disabled="!canRuleDelivery(order)" :title="ruleDeliveryReason(order)" @click="runMenuAction($event, () => emit('ruleDelivery', order))"><IconTruck /> {{ order.manualDelivering ? '发货中' : '手动发货' }}</button>
                     <button type="button" role="menuitem" :disabled="!canConfirmShipment(order)" :title="confirmShipmentReason(order)" @click="runMenuAction($event, () => emit('confirmShipment', order))"><IconTruck /> {{ order.confirming ? '处理中' : '确认发货' }}</button>
                     <div class="order-action-menu__divider"></div>

@@ -131,6 +131,33 @@ class OrderDetailFetcherTest {
     }
 
     @Test
+    void wrongItemCannotOverrideTheOriginalOrderEvenIfTheCommonItemMatches() {
+        var response = new XianyuApiCallUtils.ApiCallResult(true,
+                """
+                {"data":{"module":{"merchantCommonData":{"orderId":"order-1","itemId":"goods"},
+                "merchantItemVO":{"itemId":"other"},"merchantBuyerVO":{"userId":"buyer"}}}}
+                """, null, false);
+        var result = newFetcherWithMocks(response, Mh5tkRefreshResult.FAILED, "stale-cookie")
+                .lookup(7L, "goods", "order-1");
+        assertEquals(OrderLookupHealth.Outcome.ITEM_MISMATCH, result.outcome());
+        org.junit.jupiter.api.Assertions.assertNull(result.detail());
+    }
+
+    @Test
+    void preservesExactPlatformSkuAndBlocksAnOrderRefundedAfterListing() {
+        var response = new XianyuApiCallUtils.ApiCallResult(true,
+                """
+                {"data":{"module":{"merchantCommonData":{"orderId":"order-1","orderStatus":"待发货","inRefund":1},
+                  "merchantItemVO":{"itemId":"goods","skuId":42,"skuText":"标准"},
+                  "merchantBuyerVO":{"userId":123}}}}
+                """, null, false);
+        var detail = newFetcherWithMocks(response, Mh5tkRefreshResult.FAILED, "stale-cookie").fetch(7L, "goods", "order-1");
+        assertEquals("42", detail.skuId);
+        assertEquals("123", detail.buyerUserId);
+        assertTrue(detail.automaticDeliveryBlocked);
+    }
+
+    @Test
     void rejectsADetailResponseForAnotherOrder() {
         var response = new XianyuApiCallUtils.ApiCallResult(true,
                 """

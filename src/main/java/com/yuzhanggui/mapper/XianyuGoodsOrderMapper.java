@@ -185,6 +185,8 @@ public interface XianyuGoodsOrderMapper {
         @Result(property = "deliveryStatus", column = "delivery_status"),
         @Result(property = "deliveryChannel", column = "delivery_channel"),
         @Result(property = "lastErrorMessage", column = "last_error_message"),
+        @Result(property = "lastErrorCode", column = "last_error_code"),
+        @Result(property = "nextRetryTime", column = "next_retry_time"),
         @Result(property = "tradeStatus", column = "trade_status"),
         @Result(property = "tradeStatusText", column = "trade_status_text"),
         @Result(property = "rateEnabled", column = "rate_enabled"),
@@ -362,6 +364,26 @@ public interface XianyuGoodsOrderMapper {
     int deferBuyerVerificationRecoveryTask(@Param("id") Long id, @Param("workerId") String workerId,
                                           @Param("reason") String reason);
 
+    // Only an unclaimed, unsent task may be brought forward. Historical records never qualify.
+    String WAITING_FOR_VERIFICATION = "xianyu_account_id = #{accountId} AND state = 0 " +
+            "AND delivery_status = 'RETRY_WAIT' AND last_error_code = 'BUYER_VERIFICATION_PENDING' " +
+            "AND next_retry_time > NOW(3) AND lease_owner IS NULL AND lease_expire_time IS NULL " +
+            "AND delivery_channel IN ('WEBSOCKET','HTTP_API') " +
+            "AND COALESCE(delivered_quantity, 0) = 0 AND COALESCE(confirm_state, 0) = 0 " +
+            "AND COALESCE(confirm_task_status, '') = '' AND COALESCE(content, '') = '' " +
+            "AND COALESCE(consign_time, '') IN ('','0') AND COALESCE(trade_status, '') IN ('', 'PENDING_SHIPMENT') " +
+            "AND COALESCE(order_id, '') <> '' AND COALESCE(xy_goods_id, '') <> '' AND COALESCE(buyer_user_id, '') <> '' " +
+            "AND EXISTS (SELECT 1 FROM xianyu_account a WHERE a.id = xianyu_goods_order.xianyu_account_id AND a.status = 1)";
+
+    @Select("SELECT EXISTS(SELECT 1 FROM xianyu_goods_order WHERE " + WAITING_FOR_VERIFICATION + ")")
+    boolean hasWaitingVerification(@Param("accountId") Long accountId);
+
+    @Update("UPDATE xianyu_goods_order SET delivery_status = 'PENDING', next_retry_time = NOW(3), " +
+            "last_error_message = NULL, fail_reason = NULL WHERE " + WAITING_FOR_VERIFICATION +
+            " AND order_id = #{orderId} AND xy_goods_id = #{itemId} AND buyer_user_id = #{buyerId}")
+    int advanceVerification(@Param("accountId") Long accountId, @Param("orderId") String orderId,
+                            @Param("itemId") String itemId, @Param("buyerId") String buyerId);
+
     /** Only pre-send verification failures may resume after credentials are supplied. */
     @Update("UPDATE xianyu_goods_order SET delivery_status = 'PENDING', next_retry_time = NOW(3), " +
             "lease_owner = NULL, lease_expire_time = NULL, last_error_code = NULL, " +
@@ -391,6 +413,7 @@ public interface XianyuGoodsOrderMapper {
             "last_error_message = '外部发送已开始，进程中断时禁止自动重试' " +
             "WHERE id = #{id} AND delivery_status = 'PROCESSING' AND lease_owner = #{workerId} " +
             "AND lease_expire_time > NOW(3) " +
+            "AND COALESCE(confirm_state, 0) = 0 AND COALESCE(delivery_channel, '') <> 'PICKUP' " +
             "AND COALESCE(trade_status, '') NOT IN ('PENDING_PAYMENT','REFUNDING','REFUNDED','CLOSED','SHIPPED','COMPLETED')")
     int markExternalAttemptStarted(@Param("id") Long id, @Param("workerId") String workerId);
 
@@ -566,6 +589,8 @@ public interface XianyuGoodsOrderMapper {
         @Result(property = "deliveryStatus", column = "delivery_status"),
         @Result(property = "deliveryChannel", column = "delivery_channel"),
         @Result(property = "lastErrorMessage", column = "last_error_message"),
+        @Result(property = "lastErrorCode", column = "last_error_code"),
+        @Result(property = "nextRetryTime", column = "next_retry_time"),
         @Result(property = "tradeStatus", column = "trade_status"),
         @Result(property = "tradeStatusText", column = "trade_status_text"),
         @Result(property = "rateEnabled", column = "rate_enabled"),

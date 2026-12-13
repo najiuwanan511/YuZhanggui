@@ -10,11 +10,61 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class SystemUpdateServiceTest {
+
+    @Test
+    void versionCheckBuildsValidRequestsAndKeepsApiCredentialsOffTheWebFallback() throws Exception {
+        var client = org.mockito.Mockito.mock(HttpClient.class);
+        ReflectionTestUtils.setField(service, "httpClient", client);
+        ReflectionTestUtils.setField(service, "repository", "example/project");
+        ReflectionTestUtils.setField(service, "currentCommit", "abcdef0123456");
+        ReflectionTestUtils.setField(service, "currentVersionOverride", "1.0.14");
+        ReflectionTestUtils.setField(service, "githubToken", "fixture-token");
+        var requests = new java.util.ArrayList<HttpRequest>();
+        org.mockito.Mockito.when(client.send(org.mockito.ArgumentMatchers.any(HttpRequest.class),
+                org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<Object>>any())).thenAnswer(call -> {
+            HttpRequest request = call.getArgument(0);
+            requests.add(request);
+            @SuppressWarnings("unchecked")
+            var response = (HttpResponse<Object>) org.mockito.Mockito.mock(HttpResponse.class);
+            var path = request.uri().getPath();
+            var host = request.uri().getHost();
+            if (path.endsWith("/releases/latest") && host.equals("api.github.com")) {
+                org.mockito.Mockito.when(response.statusCode()).thenReturn(503);
+            } else {
+                org.mockito.Mockito.when(response.statusCode()).thenReturn(200);
+                if (host.equals("github.com")) {
+                    org.mockito.Mockito.when(response.uri()).thenReturn(URI.create(
+                            "https://github.com/example/project/releases/tag/v1.0.15"));
+                } else if (path.contains("/compare/")) {
+                    org.mockito.Mockito.when(response.body()).thenReturn("{\"status\":\"identical\"}");
+                } else {
+                    org.mockito.Mockito.when(response.body()).thenReturn("""
+                            [{"tag_name":"v1.0.15","body":"- 更新检查回归测试"}]
+                            """);
+                }
+            }
+            return response;
+        });
+
+        var status = service.checkStatus(true);
+
+        assertEquals("1.0.15", status.getLatestVersion());
+        assertTrue(status.isUpdateAvailable());
+        assertEquals(4, requests.size());
+        for (var request : requests) {
+            assertEquals("YuZhanggui-Update-Checker", request.headers().firstValue("User-Agent").orElseThrow());
+            assertEquals(request.uri().getHost().equals("api.github.com"),
+                    request.headers().firstValue("Authorization").isPresent());
+        }
+    }
 
     @Test
     void release110IsOfferedTo108Installations() throws Exception {

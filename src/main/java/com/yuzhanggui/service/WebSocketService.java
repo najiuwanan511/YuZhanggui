@@ -50,6 +50,9 @@ public interface WebSocketService {
      * 停止所有WebSocket连接
      */
     void stopAllWebSockets();
+
+    /** Completes the matching pending response for this account, if any. */
+    void completePendingResponse(Long accountId, String mid, int code);
     
     /**
      * 发送消息

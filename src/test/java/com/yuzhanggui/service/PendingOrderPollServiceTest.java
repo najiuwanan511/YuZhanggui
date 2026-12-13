@@ -26,6 +26,24 @@ import static org.mockito.Mockito.when;
 class PendingOrderPollServiceTest {
 
     @Test
+    void onlyUnambiguousPendingRowsAdvanceAndNeverCreateOrders() {
+        var orders = mock(XianyuGoodsOrderMapper.class);
+        var service = new PendingOrderPollService();
+        ReflectionTestUtils.setField(service, "orderMapper", orders);
+        java.util.function.BiFunction<String, String, Map<String, Object>> row = (order, state) -> Map.of(
+                "commonData", Map.of("orderId", order, "itemId", 34, "orderStatus", state),
+                "buyerInfoVO", Map.of("userId", 56L));
+        var pickup = new java.util.HashMap<>(row.apply("pickup", "待发货"));
+        pickup.put("postFee", Map.of("onlyTakeSelf", true));
+        service.advanceWaitingVerifications(7L, List.of(row.apply("12", "待发货"), pickup,
+                row.apply("13", "待发货"), row.apply("13", "退款中"), row.apply("14", "已发货"),
+                row.apply("15", "未知"), row.apply("16", "待付款"), row.apply("17", "已退款"),
+                Map.of("commonData", Map.of("orderId", "18", "itemId", "34", "orderStatus", "待发货"))));
+        verify(orders).advanceVerification(7L, "12", "34", "56");
+        org.mockito.Mockito.verifyNoMoreInteractions(orders);
+    }
+
+    @Test
     void detailEnrichmentPersistsBuyerAndGoodsIdentifiers() {
         XianyuGoodsOrderMapper orderMapper = mock(XianyuGoodsOrderMapper.class);
         OrderService orderService = mock(OrderService.class);

@@ -102,6 +102,7 @@ export const orderLookupLabels = {
   PLATFORM_ERROR: '平台未返回可用订单详情',
   INCOMPLETE_RESPONSE: '订单详情返回不完整',
   ORDER_MISMATCH: '返回的订单编号不一致',
+  ITEM_MISMATCH: '订单商品与原任务不一致',
   BUYER_MISSING: '缺少可核对的买家身份',
   BUYER_MISMATCH: '订单买家与原任务不一致',
   UNKNOWN: '订单详情暂时无法核验',

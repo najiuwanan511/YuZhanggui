@@ -61,6 +61,7 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
 
     /** A retry could duplicate text that has already reached the buyer. */
     public static final String PARTIAL_DELIVERY_REVIEW_PREFIX = "PARTIAL_DELIVERY_REVIEW: ";
+    public static final String PRE_SEND_REVIEW_PREFIX = "发货前需要核对：";
     public static final String BUYER_VERIFICATION_PENDING_PREFIX = "BUYER_VERIFICATION_PENDING: ";
 
     @Autowired
@@ -492,6 +493,7 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
             XianyuGoodsAutoDeliveryConfig deliveryConfig;
             try {
                 deliveryConfig = resolveDeliveryConfig(accountId, xyGoodsId, orderSkuId);
+                if (deliveryConfig == null) throw new IllegalStateException("该商品未配置发货内容");
             } catch (IllegalStateException e) {
                 return com.yuzhanggui.common.ResultObject.failed(e.getMessage());
             }
@@ -650,7 +652,21 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
             // Compare against the original recipient before writing platform data into the order.
             String verifiedBuyerId = verifyRecordedBuyer(accountId, currentOrder.getBuyerUserId(), orderDetail);
             String toId = requireExternalBuyerRecipientId(accountId, verifiedBuyerId);
-            String orderSkuId = firstNonBlank(orderDetail == null ? null : orderDetail.skuId, currentOrder.getSkuId());
+            if (orderDetail.automaticDeliveryBlocked || Integer.valueOf(1).equals(currentOrder.getConfirmState())
+                    || "PICKUP".equalsIgnoreCase(currentOrder.getDeliveryChannel())
+                    || (currentOrder.getConsignTime() != null && !currentOrder.getConsignTime().isBlank()
+                        && !"0".equals(currentOrder.getConsignTime()))) {
+                updateDeliveryRecordState(recordId, expectedLeaseOwner, 0, null,
+                        PRE_SEND_REVIEW_PREFIX + "订单状态或交付方式不适合自动发货，未发送。请核对平台交易状态。");
+                return;
+            }
+            if (orderDetail.skuId != null && currentOrder.getSkuId() != null && !currentOrder.getSkuId().isBlank()
+                    && !orderDetail.skuId.equals(currentOrder.getSkuId())) {
+                updateDeliveryRecordState(recordId, expectedLeaseOwner, 0, null,
+                        PRE_SEND_REVIEW_PREFIX + "订单规格与原任务不符，未发送。");
+                return;
+            }
+            String orderSkuId = firstNonBlank(orderDetail.skuId, currentOrder.getSkuId());
             int buyNum = (orderDetail != null && orderDetail.buyNum != null && orderDetail.buyNum > 0)
                     ? orderDetail.buyNum
                     : (currentOrder.getBuyNum() != null && currentOrder.getBuyNum() > 0 ? currentOrder.getBuyNum() : 1);
@@ -665,6 +681,7 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
             XianyuGoodsAutoDeliveryConfig deliveryConfig;
             try {
                 deliveryConfig = resolveDeliveryConfig(accountId, xyGoodsId, orderSkuId);
+                if (deliveryConfig == null) throw new IllegalStateException("该商品未配置发货内容");
             } catch (IllegalStateException e) {
                 log.warn("【账号{}】商品规格发货配置校验失败: xyGoodsId={}, skuId={}, reason={}",
                         accountId, xyGoodsId, orderSkuId, e.getMessage());

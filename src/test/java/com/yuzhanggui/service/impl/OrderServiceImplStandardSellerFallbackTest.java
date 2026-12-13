@@ -43,7 +43,10 @@ class OrderServiceImplStandardSellerFallbackTest {
                         {"data":{"items":[
                           {"bizOrderId":"order-1","auctionId":"goods-1","orderStatus":"2","buyerId":"buyer-1","buyerNick":"买家","auctionTitle":"测试商品","totalFee":"1.00","buyAmount":2},
                           {"bizOrderId":"order-2","auctionId":"goods-2","orderStatus":"3"},
-                          {"bizOrderId":"order-3","orderStatus":"2"}
+                          {"bizOrderId":"order-3","orderStatus":"2"},
+                          {"bizOrderId":"order-4","auctionId":"goods-4","orderStatus":"2","inRefund":true},
+                          {"bizOrderId":"order-5","auctionId":"goods-5","orderStatus":"2","postFee":{"onlyTakeSelf":true}},
+                          {"bizOrderId":"order-6","auctionId":"goods-6","orderStatus":"2","orderStatusMsg":"已发货"}
                         ]}}
                         """, null, false));
 

@@ -14,6 +14,7 @@ import com.yuzhanggui.service.AccountService;
 import com.yuzhanggui.service.DeliveryAttemptResult;
 import com.yuzhanggui.service.OrderService;
 import com.yuzhanggui.service.delivery.SkuResolver;
+import com.yuzhanggui.service.delivery.DeliveryTradeChecks;
 import com.yuzhanggui.utils.XianyuApiCallUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -528,7 +529,8 @@ public class OrderServiceImpl implements OrderService {
             String orderId = stringValue(item.get("bizOrderId"));
             String itemId = stringValue(item.get("auctionId"));
             // 接口筛选条件并非总会生效，必须以真实状态和关键 ID 二次校验。
-            if (isStandardPendingOrder(item) && hasText(orderId) && hasText(itemId)) {
+            if (isStandardPendingOrder(item) && hasText(orderId) && hasText(itemId)
+                    && !DeliveryTradeChecks.blocksAutomaticDelivery(item, Map.of())) {
                 orders.add(normalizeStandardPendingOrder(item));
             }
         }

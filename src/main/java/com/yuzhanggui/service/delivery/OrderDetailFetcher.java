@@ -55,6 +55,7 @@ public class OrderDetailFetcher {
         public String goodsTitle;
         public String totalPrice;
         public Integer buyNum;
+        public boolean automaticDeliveryBlocked;
     }
 
     /**
@@ -116,6 +117,11 @@ public class OrderDetailFetcher {
                     return finish(accountId, orderId, null, Outcome.ORDER_MISMATCH);
                 }
             }
+            if (hasConflictingItem(module, xyGoodsId)) {
+                return finish(accountId, orderId, null, Outcome.ITEM_MISMATCH);
+            }
+            info.automaticDeliveryBlocked = DeliveryTradeChecks.blocksAutomaticDelivery(module,
+                    module.get("merchantCommonData") instanceof Map<?, ?> fields ? fields : Map.of());
             parseBuyerInfo(module, info);
             parseCommonData(module, info);
             parseItemInfo(module, info);
@@ -127,6 +133,18 @@ public class OrderDetailFetcher {
         } catch (Exception e) {
             return finish(accountId, orderId, null, Outcome.UNKNOWN);
         }
+    }
+
+    private static boolean hasConflictingItem(Map<String, Object> module, String expected) {
+        if (expected == null || expected.isBlank()) return false;
+        for (String section : List.of("merchantCommonData", "merchantItemVO")) {
+            if (!(module.get(section) instanceof Map<?, ?> fields)) continue;
+            for (String key : List.of("itemId", "itemIdStr", "xyGoodsId", "goodsId")) {
+                Object value = fields.get(key);
+                if (value != null && !value.toString().isBlank() && !expected.equals(value.toString().trim())) return true;
+            }
+        }
+        return false;
     }
 
     private Lookup finish(Long accountId, String orderId, OrderDetailInfo detail, Outcome outcome) {
@@ -249,7 +267,16 @@ public class OrderDetailFetcher {
     }
 
     private void parseSkuInfo(Long accountId, String xyGoodsId, Map<String, Object> module, OrderDetailInfo info) {
-        // 优先从orderInfoVO解析SKU
+        // Prefer the exact platform SKU to matching localized display text.
+        if (module.get("merchantItemVO") instanceof Map<?, ?> item && item.get("skuId") != null) {
+            String skuId = String.valueOf(item.get("skuId")).trim();
+            if (!skuId.isBlank() && !"0".equals(skuId)) {
+                info.skuId = skuId;
+                if (item.get("skuText") instanceof String text) info.skuName = text;
+                return;
+            }
+        }
+        // 从orderInfoVO解析SKU
         Object orderInfoVO = module.get("orderInfoVO");
         if (orderInfoVO instanceof Map) {
             @SuppressWarnings("unchecked")

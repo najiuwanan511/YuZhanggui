@@ -77,6 +77,10 @@ export function queryDeliveryRecordList(data: DeliveryRecordQueryReq) {
   })
 }
 
+export function recheckDelivery(data: { xianyuAccountId: number; orderId: string }) {
+  return request<string>({ url: '/order/recheckDelivery', method: 'POST', data })
+}
+
 export function confirmShipment(data: { xianyuAccountId: number; orderId: string }) {
   return request<string>({
     url: '/order/confirmShipment',

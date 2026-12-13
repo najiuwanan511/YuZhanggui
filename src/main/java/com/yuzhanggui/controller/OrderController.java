@@ -90,6 +90,9 @@ public class OrderController {
                 dto.setDeliveryStatus(order.getDeliveryStatus());
                 dto.setDeliveryChannel(order.getDeliveryChannel());
                 dto.setLastErrorMessage(order.getLastErrorMessage());
+                dto.setLastErrorCode(order.getLastErrorCode());
+                dto.setNextRetryTime(order.getNextRetryTime() == null ? null
+                        : order.getNextRetryTime().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
                 dto.setTradeStatus(order.getTradeStatus());
                 dto.setTradeStatusText(order.getTradeStatusText());
                 dto.setRateEnabled(order.getRateEnabled());
@@ -108,6 +111,24 @@ public class OrderController {
             log.error("查询订单列表失败", e);
             return ResultObject.failed("查询订单列表失败: " + e.getMessage());
         }
+    }
+
+    /** Only the dispatcher can claim and execute the original task. No manual send or new task here. */
+    @PostMapping("/recheckDelivery")
+    public ResultObject<String> recheckDelivery(@RequestBody OrderDetailReqDTO request) {
+        if (request == null || request.getXianyuAccountId() == null
+                || request.getOrderId() == null || request.getOrderId().isBlank()) {
+            return ResultObject.failed("请指定账号和订单");
+        }
+        Long accountId = request.getXianyuAccountId();
+        String orderId = request.getOrderId();
+        var order = orderMapper.selectByAccountIdAndOrderId(accountId, orderId);
+        if (order == null || orderMapper.advanceVerification(accountId, orderId,
+                order.getXyGoodsId(), order.getBuyerUserId()) != 1) {
+            return ResultObject.failed("账号不可用或订单已不在待核验队列，请刷新后核对状态");
+        }
+        log.info("【账号{}】用户请求原发货任务提前核验: recordId={}", accountId, order.getId());
+        return ResultObject.success("已安排重新核验，核验通过后按原规则自动发货");
     }
 
     /**

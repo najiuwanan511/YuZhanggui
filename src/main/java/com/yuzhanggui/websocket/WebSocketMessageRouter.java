@@ -168,13 +168,12 @@ public class WebSocketMessageRouter {
                 Object mid = headers.get("mid");
                 if (mid != null) {
                     int codeValue = parseCodeValue(code);
-                    ((com.yuzhanggui.service.impl.WebSocketServiceImpl) webSocketService)
-                        .completePendingResponse(accountIdLong, mid.toString(), codeValue);
+                    webSocketService.completePendingResponse(accountIdLong, mid.toString(), codeValue);
                 }
             }
         } catch (Exception e) {
             // 回执匹配失败会导致发送方白等到超时，这里必须留下可见日志
-            log.warn("完成pendingResponse失败: {}", e.getMessage());
+            log.warn("完成pendingResponse失败: type={}", e.getClass().getSimpleName());
         }
         
         try {

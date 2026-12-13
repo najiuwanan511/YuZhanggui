@@ -125,16 +125,17 @@ public class DeliveryTaskScheduler {
             }
             try {
                 boolean connected = webSocketService.isConnected(account.getId());
-                if (!connected) {
+                boolean waiting = orderMapper.hasWaitingVerification(account.getId());
+                if (!connected || waiting) {
                     List<Map<String, Object>> pendingOrders = orderService.queryPendingOrders(account.getId());
                     if (pendingOrders != null && !pendingOrders.isEmpty()) {
-                        pendingOrderPollService.syncOrdersToDb(account.getId(), pendingOrders);
+                        // Online accounts already receive new orders via chat. Only wake existing tasks.
+                        if (!connected) pendingOrderPollService.syncOrdersToDb(account.getId(), pendingOrders);
+                        if (waiting) pendingOrderPollService.advanceWaitingVerifications(account.getId(), pendingOrders);
                     }
-                } else {
-                    log.debug("【账号{}】WebSocket在线，跳过待发货订单轮询", account.getId());
                 }
 
-                // Receipt/refund changes are reconciled at most once every five minutes.
+                // Receipt/refund changes are reconciled independently of delivery recovery.
                 // This preserves automatic rating without repeatedly scanning order history.
                 if (shouldReconcileOrderStatus(account.getId())) {
                     pendingOrderPollService.refreshRecentSoldOrderHistory(account.getId());
@@ -241,7 +242,8 @@ public class DeliveryTaskScheduler {
     private boolean requiresManualReview(XianyuGoodsOrder task, XianyuGoodsOrder result) {
         return kamiItemMapper.countByOrderAndStatus(task.getOrderId(), KamiStatus.REVIEW_REQUIRED.getCode()) > 0
                 || (result != null && result.getFailReason() != null
-                && result.getFailReason().startsWith(AutoDeliveryServiceImpl.PARTIAL_DELIVERY_REVIEW_PREFIX));
+                && (result.getFailReason().startsWith(AutoDeliveryServiceImpl.PARTIAL_DELIVERY_REVIEW_PREFIX)
+                    || result.getFailReason().startsWith(AutoDeliveryServiceImpl.PRE_SEND_REVIEW_PREFIX)));
     }
 
     private String buildWorkerId() {
