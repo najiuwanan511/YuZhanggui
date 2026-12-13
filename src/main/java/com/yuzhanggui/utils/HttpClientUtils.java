@@ -75,7 +75,7 @@ public class HttpClientUtils {
      */
     public static HttpResponseResult postWithHeaders(String url, Map<String, String> headers, Map<String, String> body) {
         try {
-            log.info("发送POST请求(带响应头): {}", url);
+            log.debug("发送平台 HTTP POST 请求");
             HttpHeaders httpHeaders = new HttpHeaders();
             httpHeaders.setContentType(MediaType.APPLICATION_FORM_URLENCODED);
 
@@ -113,15 +113,32 @@ public class HttpClientUtils {
 
             return result;
         } catch (Exception e) {
-            log.error("HTTP POST请求失败(带响应头): url={}", url, e);
-            return null;
+            HttpResponseResult result = new HttpResponseResult();
+            if (e instanceof org.springframework.web.client.RestClientResponseException response) {
+                result.setStatusCode(response.getStatusCode().value());
+                result.setFailure(HttpFailure.HTTP_ERROR);
+            } else if (e instanceof org.springframework.web.client.ResourceAccessException io) {
+                Throwable cause = io.getMostSpecificCause();
+                result.setFailure(cause instanceof java.net.SocketTimeoutException
+                        || cause instanceof java.net.http.HttpTimeoutException
+                        ? HttpFailure.NETWORK_TIMEOUT : HttpFailure.NETWORK_FAILURE);
+            } else {
+                result.setFailure(HttpFailure.UNKNOWN);
+            }
+            log.warn("平台 HTTP POST 失败: status={}, type={}", result.getStatusCode(), result.getFailure());
+            return result;
         }
     }
 
     /**
      * HTTP响应结果（包含响应头）
      */
+    public enum HttpFailure { HTTP_ERROR, NETWORK_TIMEOUT, NETWORK_FAILURE, UNKNOWN }
+
     public static class HttpResponseResult {
+        private HttpFailure failure;
+        public HttpFailure getFailure() { return failure; }
+        public void setFailure(HttpFailure failure) { this.failure = failure; }
         private String body;
         private int statusCode;
         private HttpHeaders headers;

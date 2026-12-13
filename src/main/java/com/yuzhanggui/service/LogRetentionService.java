@@ -8,10 +8,8 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
-import java.util.stream.Stream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -54,14 +52,14 @@ public class LogRetentionService {
         SaveSettingReqBO setting = new SaveSettingReqBO();
         setting.setSettingKey(RETENTION_DAYS_SETTING);
         setting.setSettingValue(String.valueOf(days));
-        setting.setSettingDesc("项目日志保留天数：应用日志文件和操作日志会在每天凌晨自动清理");
+        setting.setSettingDesc("项目日志保留天数：项目日志超过保留时间后按小时清理");
         sysSettingService.saveSetting(setting);
 
         return cleanExpiredLogs(days);
     }
 
-    /** Runs every day after the configured retention policy has been saved. */
-    @Scheduled(cron = "${app.log-retention.cron:0 30 3 * * *}", zone = "${app.log-retention.zone:Asia/Shanghai}")
+    /** Runs every hour after the configured retention policy has been saved. */
+    @Scheduled(cron = "${app.log-retention.cron:0 30 * * * *}", zone = "${app.log-retention.zone:Asia/Shanghai}")
     public void cleanExpiredLogsOnSchedule() {
         Integer days = parseSupportedDays(sysSettingService.getSettingValue(RETENTION_DAYS_SETTING));
         if (days == null) {
@@ -80,66 +78,50 @@ public class LogRetentionService {
     }
 
     private int deleteExpiredFileLogDirectories(Instant cutoff) {
-        Path logHome = Path.of(System.getProperty("user.dir"), "logs");
-        if (!Files.isDirectory(logHome)) {
-            return 0;
-        }
-
-        List<Path> logDirectories;
-        try (Stream<Path> paths = Files.list(logHome)) {
-            logDirectories = paths
-                    .filter(Files::isDirectory)
-                    .filter(path -> path.getFileName().toString().matches("\\d{4}-\\d{2}-\\d{2}"))
-                    .toList();
+        try {
+            return deleteExpiredLogs(ProjectLogFiles.root(), cutoff);
         } catch (IOException exception) {
-            log.warn("无法枚举应用日志目录，跳过文件日志清理", exception);
+            log.warn("无法枚举项目日志目录，跳过文件日志清理", exception);
             return 0;
         }
+    }
 
+    static int deleteExpiredLogs(Path logHome, Instant cutoff) throws IOException {
         int deleted = 0;
-        for (Path logDirectory : logDirectories) {
-            if (!isDirectoryExpired(logDirectory, cutoff)) {
-                continue;
+        for (Path day : ProjectLogFiles.children(logHome)) {
+            if (!ProjectLogFiles.dayFolder(day)) continue;
+            for (Path hour : ProjectLogFiles.children(day)) {
+                if (ProjectLogFiles.hourFolder(hour) && cleanSegment(hour, cutoff)) deleted++;
             }
-            try {
-                deleteRecursively(logDirectory);
-                deleted++;
-            } catch (IOException exception) {
-                log.warn("无法删除过期应用日志目录: {}", logDirectory, exception);
-            }
+            if (cleanSegment(day, cutoff)) deleted++;
         }
         return deleted;
     }
 
-    private boolean isDirectoryExpired(Path directory, Instant cutoff) {
-        try (Stream<Path> paths = Files.walk(directory)) {
-            Instant newestChange = paths
-                    .filter(Files::isRegularFile)
-                    .map(this::lastModified)
-                    .max(Comparator.naturalOrder())
-                    .orElseGet(() -> lastModified(directory));
-            return newestChange.isBefore(cutoff);
-        } catch (IOException exception) {
-            log.warn("无法检查应用日志目录修改时间，保留该目录: {}", directory, exception);
-            return false;
-        }
-    }
-
-    private Instant lastModified(Path path) {
-        try {
-            return Files.getLastModifiedTime(path).toInstant();
-        } catch (IOException exception) {
-            // A failed timestamp read must never lead to deleting a directory.
-            return Instant.now();
-        }
-    }
-
-    private void deleteRecursively(Path directory) throws IOException {
-        try (Stream<Path> paths = Files.walk(directory)) {
-            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
-                Files.deleteIfExists(path);
+    private static boolean cleanSegment(Path segment, Instant cutoff) throws IOException {
+        List<Path> children = ProjectLogFiles.children(segment);
+        List<Path> files = children.stream().filter(ProjectLogFiles::managedLog).toList();
+        for (Path file : files) {
+            try {
+                if (!Files.getLastModifiedTime(file, java.nio.file.LinkOption.NOFOLLOW_LINKS).toInstant().isBefore(cutoff)) {
+                    return false;
+                }
+            } catch (IOException exception) {
+                // A timestamp that could not be read never authorizes deleting the segment.
+                return false;
             }
         }
+        for (Path file : files) Files.deleteIfExists(file);
+        boolean empty = ProjectLogFiles.children(segment).isEmpty();
+        if (empty && (!files.isEmpty()
+                || Files.getLastModifiedTime(segment, java.nio.file.LinkOption.NOFOLLOW_LINKS).toInstant().isBefore(cutoff))) {
+            try {
+                Files.deleteIfExists(segment);
+            } catch (java.nio.file.DirectoryNotEmptyException ignored) {
+                // A fresh log file appeared while this directory was being inspected.
+            }
+        }
+        return !files.isEmpty();
     }
 
     private Integer parseSupportedDays(String value) {

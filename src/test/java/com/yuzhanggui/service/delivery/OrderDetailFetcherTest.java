@@ -119,6 +119,30 @@ class OrderDetailFetcherTest {
                 eq(7L), eq("mtop.taobao.idle.trade.merchant.full.info"), anyMap(), anyString());
     }
 
+    @Test
+    void distinguishesOrderTimeoutFromAConnectedAccountsSuccessfulLookup() {
+        var timedOut = new XianyuApiCallUtils.ApiCallResult(false, null, "should not be exported", false,
+                XianyuApiCallUtils.ApiFailure.NETWORK_TIMEOUT);
+        var fetcher = newFetcherWithMocks(timedOut, Mh5tkRefreshResult.FAILED, "stale-cookie");
+        assertEquals(OrderLookupHealth.Outcome.NETWORK_TIMEOUT, fetcher.lookup(7L, "goods", "order-1").outcome());
+        var health = (OrderLookupHealth) ReflectionTestUtils.getField(fetcher, "orderLookupHealth");
+        assertEquals(OrderLookupHealth.Outcome.NETWORK_TIMEOUT, health.get(7L).outcome());
+        org.junit.jupiter.api.Assertions.assertNull(health.get(8L));
+    }
+
+    @Test
+    void rejectsADetailResponseForAnotherOrder() {
+        var response = new XianyuApiCallUtils.ApiCallResult(true,
+                """
+                {"data":{"module":{"merchantCommonData":{"orderId":"other-order"},
+                                  "merchantBuyerVO":{"userId":"some-buyer"}}}}
+                """, null, false);
+        var fetcher = newFetcherWithMocks(response, Mh5tkRefreshResult.FAILED, "stale-cookie");
+        var result = fetcher.lookup(7L, "goods", "order-1");
+        assertEquals(OrderLookupHealth.Outcome.ORDER_MISMATCH, result.outcome());
+        org.junit.jupiter.api.Assertions.assertNull(result.detail());
+    }
+
     private OrderDetailFetcher newFetcherWithMocks(XianyuApiCallUtils.ApiCallResult firstResult,
                                                    Mh5tkRefreshResult refreshResult,
                                                    String refreshedCookie) {

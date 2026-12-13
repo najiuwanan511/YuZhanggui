@@ -65,5 +65,14 @@ class WebSocketStatusTest {
         assertTrue(failed.getLastFailureAt() > 0);
         request.setXianyuAccountId(8L);
         assertNull(controller.getWebSocketStatus(request).getData().getLastFailureReason());
+
+        var lookup = new com.yuzhanggui.service.delivery.OrderLookupHealth();
+        ReflectionTestUtils.setField(controller, "orderLookupHealth", lookup);
+        lookup.record(8L, com.yuzhanggui.service.delivery.OrderLookupHealth.Outcome.NETWORK_TIMEOUT);
+        var healthySocket = controller.getWebSocketStatus(request).getData();
+        assertTrue(healthySocket.getConnected());
+        org.junit.jupiter.api.Assertions.assertEquals("NETWORK_TIMEOUT", healthySocket.getOrderLookupOutcome());
+        request.setXianyuAccountId(7L);
+        assertNull(controller.getWebSocketStatus(request).getData().getOrderLookupOutcome());
     }
 }

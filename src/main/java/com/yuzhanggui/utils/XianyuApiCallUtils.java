@@ -103,19 +103,30 @@ public class XianyuApiCallUtils {
                                            String cookiesStr, String endpointVersion, Map<String, String> extraHeaders,
                                            Map<String, String> extraQueryParams, int retryCount, long generation) {
         if (credentialUpdateCoordinator.generation(accountId) != generation) return staleCredential();
-        if (isVerificationPaused(accountId)) {
-            log.info("【账号{}】正在等待安全验证，已阻止平台API请求: {}", accountId, apiName);
-            return new ApiCallResult(false, null, "账号正在等待安全验证，自动请求已暂停", false);
+        var blocked = requestBlockReason(accountId);
+        if (blocked != null) {
+            if (blocked == ApiFailure.VERIFICATION_REQUIRED) {
+                return new ApiCallResult(false, null, "账号正在等待安全验证，自动请求已暂停", false, blocked);
+            }
+            return new ApiCallResult(false, null, "账号状态暂时无法确认，平台请求已暂停", false, blocked);
         }
         try {
             XianyuApiUtils.ApiCallResultWithHeaders result = XianyuApiUtils.callApiWithHeaders(
                     apiName, dataMap, cookiesStr, endpointVersion, null, null,
                     extraHeaders, extraQueryParams);
 
+            if (result.getFailure() != null) {
+                return switch (result.getFailure()) {
+                    case HTTP_ERROR -> new ApiCallResult(false, null, "平台 HTTP 请求失败", false, ApiFailure.HTTP_ERROR);
+                    case NETWORK_TIMEOUT -> new ApiCallResult(false, null, "平台请求超时", false, ApiFailure.NETWORK_TIMEOUT);
+                    case NETWORK_FAILURE -> new ApiCallResult(false, null, "平台网络请求失败", false, ApiFailure.NETWORK_FAILURE);
+                    case UNKNOWN -> new ApiCallResult(false, null, "平台请求失败", false, ApiFailure.UNKNOWN);
+                };
+            }
             String response = result.getBody();
             if (response == null || response.isEmpty()) {
                 log.error("【账号{}】API调用失败：响应为空", accountId);
-                return new ApiCallResult(false, null, "响应为空", false);
+                return new ApiCallResult(false, null, "响应为空", false, ApiFailure.INCOMPLETE_RESPONSE);
             }
 
             // 2. 【关键】处理响应中的Set-Cookie（参考Python: session自动处理 + clear_duplicate_cookies）
@@ -136,7 +147,7 @@ public class XianyuApiCallUtils {
 
             if (ret == null || ret.isEmpty()) {
                 log.error("【账号{}】API响应格式错误：缺少ret字段", accountId);
-                return new ApiCallResult(false, response, "响应格式错误", false);
+                return new ApiCallResult(false, response, "响应格式错误", false, ApiFailure.INCOMPLETE_RESPONSE);
             }
 
             String retCode = ret.get(0);
@@ -203,13 +214,13 @@ public class XianyuApiCallUtils {
                 return credentialUpdateCoordinator.withAccountLock(accountId, () -> {
                     if (!isCurrentCredential(accountId, responseCredential, generation)) return staleCredential();
                     webSocketTokenService.pauseForVerification(accountId, null, "平台API返回风控验证：" + apiName);
-                    return new ApiCallResult(false, null, "触发风控，需要人工处理", false);
+                    return new ApiCallResult(false, null, "触发风控，需要人工处理", false, ApiFailure.VERIFICATION_REQUIRED);
                 });
             }
 
             // 7. 其他错误
             log.error("【账号{}】API调用失败: {}", accountId, retCode);
-            return new ApiCallResult(false, response, retCode, false);
+            return new ApiCallResult(false, response, retCode, false, ApiFailure.PLATFORM_ERROR);
 
         } catch (Exception e) {
             log.error("【账号{}】API调用异常: apiName={}", accountId, apiName, e);
@@ -218,7 +229,7 @@ public class XianyuApiCallUtils {
     }
 
     private ApiCallResult staleCredential() {
-        return new ApiCallResult(false, null, "请求使用的账号凭证已更新，请重新操作", false);
+        return new ApiCallResult(false, null, "请求使用的账号凭证已更新，请重新操作", false, ApiFailure.CREDENTIAL_CHANGED);
     }
 
     private boolean isCurrentCredential(Long accountId, String snapshot, long generation) {
@@ -329,33 +340,45 @@ public class XianyuApiCallUtils {
                retCode.contains("FAIL_SYS_USER_VALIDATE");
     }
 
-    private boolean isVerificationPaused(Long accountId) {
-        if (accountId == null) return false;
-        if (webSocketTokenService.isCaptchaPending(accountId)) return true;
+    private ApiFailure requestBlockReason(Long accountId) {
+        if (accountId == null) return null;
         try {
+            if (webSocketTokenService.isCaptchaPending(accountId)) return ApiFailure.VERIFICATION_REQUIRED;
             XianyuAccount account = accountMapper.selectById(accountId);
-            return account != null && Integer.valueOf(-2).equals(account.getStatus());
+            return account != null && Integer.valueOf(-2).equals(account.getStatus())
+                    ? ApiFailure.VERIFICATION_REQUIRED : null;
         } catch (Exception exception) {
-            log.warn("【账号{}】读取验证暂停状态失败，本次按安全策略阻止平台请求", accountId);
-            return true;
+            log.warn("【账号{}】读取账号状态失败，本次暂停平台请求", accountId);
+            return ApiFailure.UNKNOWN;
         }
     }
     
     /**
      * API调用结果封装类
      */
+    public enum ApiFailure { HTTP_ERROR, NETWORK_TIMEOUT, NETWORK_FAILURE, INCOMPLETE_RESPONSE,
+        VERIFICATION_REQUIRED, CREDENTIAL_CHANGED, PLATFORM_ERROR, TOKEN_EXPIRED, UNKNOWN }
+
     public static class ApiCallResult {
         private final boolean success;
         private final String response;
         private final String errorMessage;
         private final boolean tokenExpired;
-        
+        private final ApiFailure failure;
+
         public ApiCallResult(boolean success, String response, String errorMessage, boolean tokenExpired) {
+            this(success, response, errorMessage, tokenExpired, tokenExpired ? ApiFailure.TOKEN_EXPIRED : ApiFailure.UNKNOWN);
+        }
+
+        public ApiCallResult(boolean success, String response, String errorMessage, boolean tokenExpired, ApiFailure failure) {
             this.success = success;
             this.response = response;
             this.errorMessage = errorMessage;
             this.tokenExpired = tokenExpired;
+            this.failure = failure;
         }
+
+        public ApiFailure getFailure() { return failure; }
         
         public boolean isSuccess() {
             return success;

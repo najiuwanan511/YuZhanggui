@@ -346,7 +346,11 @@ const getDeliveryPresentation = (order: DeliveryRecordItem): StatusPresentation 
   if (status === 'FAILED' || order.state === -1) return { text: '发货失败', tone: 'danger', reason }
   if (status === 'SKIPPED') return { text: '未自动发货', tone: 'muted', reason }
   if (status === 'PROCESSING') return { text: '发货处理中', tone: 'warning' }
-  if (status === 'RETRY_WAIT') return { text: '等待重试', tone: 'warning', reason }
+  if (status === 'RETRY_WAIT') return {
+    text: order.lastErrorCode === 'BUYER_VERIFICATION_PENDING' ? '待重新核验' : '等待重试',
+    tone: 'warning',
+    reason: [reason, order.nextRetryTime ? `下次重试：${order.nextRetryTime}` : ''].filter(Boolean).join(' '),
+  }
   if (status === 'ZERO_WAITING_INPUT') return { text: '等待买家提交', tone: 'warning' }
   if (status === 'ZERO_SUBMITTING') return { text: '正在提交 Zero', tone: 'warning' }
   if (status === 'ZERO_SUBMIT_RETRY') return { text: 'Zero 提交重试', tone: 'warning', reason }
@@ -702,7 +706,7 @@ const getRedFlowerPresentation = (order: DeliveryRecordItem): StatusPresentation
                   </div>
                   <div v-if="detailData.failReason && !isSelfPickup(detailData)" class="detail-dialog__row">
                     <span class="detail-dialog__label">失败原因</span>
-                    <span class="detail-dialog__value detail-dialog__fail">{{ detailData.failReason }}</span>
+                    <span class="detail-dialog__value detail-dialog__fail">{{ getDetailDeliveryPresentation(detailData).reason || detailData.failReason }}</span>
                   </div>
                   <div class="detail-dialog__row">
                     <span class="detail-dialog__label">{{ isSelfPickup(detailData) ? '交接状态' : '确认状态' }}</span>

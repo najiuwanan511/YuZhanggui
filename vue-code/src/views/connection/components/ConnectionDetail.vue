@@ -4,7 +4,7 @@ import { showConfirm } from '@/utils/confirm'
 import { toast } from '@/utils/toast'
 import { getConnectionStatus, startConnection, stopConnection, refreshToken } from '@/api/websocket'
 import type { WebSocketStatus } from '@/api/websocket'
-import { connectionDiagnostic, createConnectionContext, failureReasons, failureStages, lastConnectionFailure, renewalCode, renewalLabels, requiresVerification, sameAccount } from '../connection-diagnostics'
+import { connectionDiagnostic, createConnectionContext, failureReasons, failureStages, lastConnectionFailure, lastOrderLookup, orderLookupLabels, renewalCode, renewalLabels, requiresVerification, sameAccount } from '../connection-diagnostics'
 import { updateAccount } from '@/api/account'
 import { showSuccess, showError, showInfo } from '@/utils'
 import CredentialModal from './CredentialModal.vue'
@@ -338,6 +338,7 @@ const renewalLabel = computed(() => {
   return code === 'UNKNOWN' ? '未知' : renewalLabels[code]
 })
 const lastFailure = computed(() => lastConnectionFailure(connectionStatus.value))
+const orderLookup = computed(() => lastOrderLookup(connectionStatus.value))
 const downloadDiagnostic = () => {
   const status = connectionStatus.value
   if (!status || !sameAccount(status.xianyuAccountId, props.accountId)) return
@@ -452,13 +453,26 @@ onBeforeUnmount(() => {
             </label>
           </div>
 
-          <div class="status-card" :class="connectionStatus.autoDeliveryOn ? 'status-card--success' : 'status-card--danger'">
+          <div class="status-card" :class="orderLookup ? orderLookup.outcome === 'AVAILABLE' ? 'status-card--success' : 'status-card--danger' : 'status-card--neutral'">
+            <div class="status-card__icon">
+              <component :is="orderLookup?.outcome === 'AVAILABLE' ? IconCheck : IconAlert" />
+            </div>
+            <div class="status-card__content">
+              <span class="status-card__title">订单核验（最近一次）</span>
+              <span class="status-card__desc">
+                {{ orderLookup ? orderLookupLabels[orderLookup.outcome] : '暂无订单核验记录' }}
+              </span>
+              <small v-if="orderLookup">{{ new Date(orderLookup.checkedAt).toLocaleString() }}</small>
+            </div>
+          </div>
+
+          <div class="status-card status-card--neutral">
             <div class="status-card__icon">
               <component :is="connectionStatus.autoDeliveryOn ? IconCheck : IconAlert" />
             </div>
             <div class="status-card__content">
               <span class="status-card__title">自动发货</span>
-              <span class="status-card__desc">{{ connectionStatus.autoDeliveryOn ? (connectionStatus.connected ? 'WS 发货' : '凭证发货') : '未开启' }}</span>
+              <span class="status-card__desc">{{ connectionStatus.autoDeliveryOn ? '已开启（实际发货需通过订单核验）' : '未开启' }}</span>
             </div>
           </div>
 

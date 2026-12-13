@@ -54,7 +54,8 @@ class AutoDeliveryServiceImplTest {
         when(orders.selectById(11L)).thenReturn(order);
         when(goods.selectByAccountAndGoodsId(7L, "goods-1")).thenReturn(goodsConfig);
         when(configs.findByAccountIdAndGoodsIdNoSku(7L, "goods-1")).thenReturn(config);
-        when(details.fetch(7L, "goods-1", "order-1")).thenReturn(detail);
+        when(details.lookup(7L, "goods-1", "order-1")).thenReturn(new OrderDetailFetcher.Lookup(detail,
+                com.yuzhanggui.service.delivery.OrderLookupHealth.Outcome.AVAILABLE));
         when(accounts.selectList(null)).thenReturn(java.util.List.of());
         when(resolver.resolve(eq(1), org.mockito.ArgumentMatchers.any())).thenReturn("delivery content");
         when(platform.consignDummyDelivery(eq(7L), eq("order-1"), eq("delivery content"), org.mockito.ArgumentMatchers.anyList()))
@@ -293,9 +294,10 @@ class AutoDeliveryServiceImplTest {
         when(orderMapper.selectById(11L)).thenReturn(order);
         when(blacklistService.blockedMessage(7L, "buyer-42")).thenReturn(null);
         when(goodsConfigMapper.selectByAccountAndGoodsId(7L, "goods-1")).thenReturn(goodsConfig);
-        when(orderDetailFetcher.fetch(7L, "goods-1", "order-1")).thenReturn(null);
+        when(orderDetailFetcher.lookup(7L, "goods-1", "order-1")).thenReturn(new OrderDetailFetcher.Lookup(null,
+                com.yuzhanggui.service.delivery.OrderLookupHealth.Outcome.NETWORK_TIMEOUT));
         when(orderMapper.updateStateContentAndFailReason(eq(11L), eq(0), isNull(),
-                argThat(reason -> reason != null && reason.contains("Cookie")))).thenReturn(1);
+                argThat(reason -> reason != null && reason.contains("超时")))).thenReturn(1);
 
         AutoDeliveryServiceImpl service = new AutoDeliveryServiceImpl();
         ReflectionTestUtils.setField(service, "orderMapper", orderMapper);
@@ -308,7 +310,43 @@ class AutoDeliveryServiceImplTest {
         verify(orderMapper).updateStateContentAndFailReason(
                 eq(11L), eq(0), isNull(),
                 argThat(reason -> reason.startsWith(AutoDeliveryServiceImpl.BUYER_VERIFICATION_PENDING_PREFIX)
-                        && reason.contains("Cookie")));
+                        && reason.contains("超时")));
+    }
+
+    @Test
+    void buyerMismatchIsCheckedBeforeUpdatingTheOrderOrSending() {
+        var service = new AutoDeliveryServiceImpl();
+        var orders = mock(XianyuGoodsOrderMapper.class);
+        var goods = mock(XianyuGoodsConfigMapper.class);
+        var details = mock(OrderDetailFetcher.class);
+        var socket = mock(WebSocketService.class);
+        var cards = mock(com.yuzhanggui.service.KamiConfigService.class);
+        var order = new XianyuGoodsOrder();
+        order.setBuyerUserId("original-buyer");
+        var config = new XianyuGoodsConfig();
+        config.setXianyuAutoDeliveryOn(1);
+        var detail = new OrderDetailFetcher.OrderDetailInfo();
+        detail.buyerUserId = "different-buyer";
+        when(orders.selectById(11L)).thenReturn(order);
+        when(orders.updateStateContentAndFailReason(eq(11L), eq(0), isNull(),
+                org.mockito.ArgumentMatchers.anyString())).thenReturn(1);
+        when(goods.selectByAccountAndGoodsId(7L, "goods-1")).thenReturn(config);
+        when(details.lookup(7L, "goods-1", "order-1")).thenReturn(new OrderDetailFetcher.Lookup(detail,
+                com.yuzhanggui.service.delivery.OrderLookupHealth.Outcome.AVAILABLE));
+        ReflectionTestUtils.setField(service, "orderMapper", orders);
+        ReflectionTestUtils.setField(service, "goodsConfigMapper", goods);
+        ReflectionTestUtils.setField(service, "orderDetailFetcher", details);
+        ReflectionTestUtils.setField(service, "blacklistService", mock(BuyerBlacklistService.class));
+        ReflectionTestUtils.setField(service, "webSocketService", socket);
+        ReflectionTestUtils.setField(service, "kamiConfigService", cards);
+
+        service.executeDelivery(11L, 7L, "goods-1", "original-buyer@goofish", "order-1", "buyer", false);
+        var checks = org.mockito.Mockito.inOrder(orders);
+        checks.verify(orders).selectById(11L);
+        checks.verify(orders).updateStateContentAndFailReason(eq(11L), eq(0), isNull(),
+                argThat(text -> text.contains("原发货任务不一致")));
+        checks.verifyNoMoreInteractions();
+        org.mockito.Mockito.verifyNoInteractions(socket, cards);
     }
 
     private AutoDeliveryServiceImpl deliveryService(GoodsSkuService goodsSkuService,

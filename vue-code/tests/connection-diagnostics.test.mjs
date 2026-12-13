@@ -56,7 +56,7 @@ test('the diagnostic exports only typed fields, not messages, credentials, URLs 
     unb: 'private account identifier',
   }, 2000, true)
   assert.deepEqual(result, {
-    schemaVersion: 2,
+    schemaVersion: 3,
     accountId: '7',
     checkedAt: '1970-01-01T00:00:02.000Z',
     stale: true,
@@ -67,6 +67,7 @@ test('the diagnostic exports only typed fields, not messages, credentials, URLs 
     renewalNextRetryAt: null,
     verificationRequired: true,
     lastFailure: null,
+    lastOrderLookup: null,
   })
   const unknown = connectionDiagnostic({ tokenRenewalState: '__proto__', cookieStatus: 'secret' }, 2000, false)
   assert.equal(unknown.renewalState, 'UNKNOWN')
@@ -92,4 +93,14 @@ test('accepts serialized timestamps and only allowlisted failure classifications
     xianyuAccountId: 'secret', lastFailureStage: 'COOKIE_CHECK', lastFailureReason: 'private response',
     lastFailureAt: '3000',
   }, 2000, false).lastFailure, null)
+})
+
+test('keeps order verification independent from the message socket and hides free-text reasons', () => {
+  const result = connectionDiagnostic({
+    xianyuAccountId: '7', connected: true, orderLookupOutcome: 'BUYER_MISMATCH', orderLookupCheckedAt: '3000',
+    orderLookupError: 'private response body',
+  }, 4000, false)
+  assert.equal(result.messageConnection, 'CONNECTED')
+  assert.deepEqual(result.lastOrderLookup, { outcome: 'BUYER_MISMATCH', checkedAt: '1970-01-01T00:00:03.000Z' })
+  assert.equal(JSON.stringify(result).includes('private'), false)
 })

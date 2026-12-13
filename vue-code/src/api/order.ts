@@ -34,6 +34,8 @@ export interface DeliveryRecordVO {
   deliveryStatus?: string
   deliveryChannel?: string
   lastErrorMessage?: string
+  lastErrorCode?: string
+  nextRetryTime?: string
   tradeStatus?: string
   tradeStatusText?: string
   rateEnabled?: number

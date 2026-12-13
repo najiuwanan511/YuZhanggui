@@ -62,6 +62,10 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
     /** A retry could duplicate text that has already reached the buyer. */
     public static final String PARTIAL_DELIVERY_REVIEW_PREFIX = "PARTIAL_DELIVERY_REVIEW: ";
     public static final String BUYER_VERIFICATION_PENDING_PREFIX = "BUYER_VERIFICATION_PENDING: ";
+
+    @Autowired
+    private com.yuzhanggui.service.delivery.OrderLookupHealth orderLookupHealth =
+            new com.yuzhanggui.service.delivery.OrderLookupHealth();
     private static final long IMAGE_TO_TEXT_DELAY_MS = 1500L;
     private static final long TEXT_TO_TEXT_DELAY_MS = 1000L;
     private final Set<String> activeManualRedeliveries = ConcurrentHashMap.newKeySet();
@@ -350,6 +354,9 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
             dto.setDeliveryChannel(record.getDeliveryChannel());
             dto.setFailReason(record.getFailReason());
             dto.setLastErrorMessage(record.getLastErrorMessage());
+            dto.setLastErrorCode(record.getLastErrorCode());
+            dto.setNextRetryTime(record.getNextRetryTime() == null ? null
+                    : record.getNextRetryTime().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
             dto.setTradeStatus(record.getTradeStatus());
             dto.setTradeStatusText(record.getTradeStatusText());
             dto.setRateEnabled(record.getRateEnabled());
@@ -471,6 +478,8 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
         boolean messageSent = false;
         try {
             OrderDetailFetcher.OrderDetailInfo orderDetail = orderDetailFetcher.fetch(accountId, xyGoodsId, orderId);
+            String verifiedBuyerId = verifyRecordedBuyer(accountId, record.getBuyerUserId(), orderDetail);
+            String toId = requireExternalBuyerRecipientId(accountId, verifiedBuyerId);
             record = persistOrderDetailAndReload(record, xyGoodsId, orderDetail);
             xyGoodsId = firstNonBlank(record.getXyGoodsId(),
                     orderDetail == null ? null : orderDetail.xyGoodsId, xyGoodsId);
@@ -492,9 +501,6 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                 return com.yuzhanggui.common.ResultObject.failed("Zero 异步订单请等待买家提交内容，不能按普通发货方式补发");
             }
             cardDelivery = deliveryMode == 2;
-            String verifiedBuyerId = requireVerifiedBuyerRecipientId(record.getBuyerUserId(),
-                    orderDetail == null ? null : orderDetail.buyerUserId);
-            String toId = requireExternalBuyerRecipientId(accountId, verifiedBuyerId);
             String finalBlacklistReason = blacklistService.blockedMessage(accountId, verifiedBuyerId);
             if (finalBlacklistReason != null) {
                 return com.yuzhanggui.common.ResultObject.failed(finalBlacklistReason);
@@ -634,14 +640,16 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                 return;
             }
 
-            OrderDetailFetcher.OrderDetailInfo orderDetail = orderDetailFetcher.fetch(accountId, xyGoodsId, orderId);
-            if (orderDetail == null && orderId != null && !orderId.isEmpty()) {
-                log.warn("【账号{}】订单买家身份暂时无法核验，延迟重试: orderId={}", accountId, orderId);
-                String failReason = BUYER_VERIFICATION_PENDING_PREFIX
-                        + "订单详情查询失败，可能是 Cookie 失效或平台接口暂时异常；卡密未发送，将自动重试";
-                updateDeliveryRecordState(recordId, expectedLeaseOwner, 0, null, failReason);
+            OrderDetailFetcher.Lookup lookup = orderDetailFetcher.lookup(accountId, xyGoodsId, orderId);
+            OrderDetailFetcher.OrderDetailInfo orderDetail = lookup.detail();
+            if (orderDetail == null) {
+                String reason = BUYER_VERIFICATION_PENDING_PREFIX + lookup.outcome().description();
+                updateDeliveryRecordState(recordId, expectedLeaseOwner, 0, null, reason);
                 return;
             }
+            // Compare against the original recipient before writing platform data into the order.
+            String verifiedBuyerId = verifyRecordedBuyer(accountId, currentOrder.getBuyerUserId(), orderDetail);
+            String toId = requireExternalBuyerRecipientId(accountId, verifiedBuyerId);
             String orderSkuId = firstNonBlank(orderDetail == null ? null : orderDetail.skuId, currentOrder.getSkuId());
             int buyNum = (orderDetail != null && orderDetail.buyNum != null && orderDetail.buyNum > 0)
                     ? orderDetail.buyNum
@@ -667,9 +675,6 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
 
             int deliveryMode = deliveryConfig.getDeliveryMode() != null ? deliveryConfig.getDeliveryMode() : 1;
             cardDelivery = deliveryMode == 2;
-            String verifiedBuyerId = requireVerifiedBuyerRecipientId(currentOrder.getBuyerUserId(),
-                    orderDetail == null ? null : orderDetail.buyerUserId);
-            String toId = requireExternalBuyerRecipientId(accountId, verifiedBuyerId);
             blacklistReason = blacklistService.blockedMessage(accountId, verifiedBuyerId);
             if (blacklistReason != null) {
                 updateDeliveryRecordState(recordId, expectedLeaseOwner, -1, null, blacklistReason);
@@ -1161,14 +1166,33 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
      * The chat notification is only a trigger. A delivery recipient must exactly match the buyer
      * returned by the order-detail API; otherwise the task is stopped before any card is reserved.
      */
-    static String requireVerifiedBuyerRecipientId(String recordedBuyerUserId, String platformBuyerUserId) {
-        String recordedRecipientId = requireBuyerRecipientId(recordedBuyerUserId);
-        String platformRecipientId = requireBuyerRecipientId(platformBuyerUserId);
-        if (!recordedRecipientId.equals(platformRecipientId)) {
-            throw new IllegalStateException(BUYER_VERIFICATION_PENDING_PREFIX
-                    + "订单详情买家与触发会话买家不一致；卡密未发送，等待重新核验");
+    private String verifyRecordedBuyer(Long accountId, String recordedBuyerId, OrderDetailFetcher.OrderDetailInfo detail) {
+        try {
+            return requireVerifiedBuyerRecipientId(recordedBuyerId, detail == null ? null : detail.buyerUserId);
+        } catch (BuyerVerificationException e) {
+            if (detail != null) orderLookupHealth.record(accountId, e.outcome);
+            throw e;
         }
-        return recordedRecipientId;
+    }
+
+    static String requireVerifiedBuyerRecipientId(String recordedBuyerUserId, String platformBuyerUserId) {
+        var recorded = normalizeRecipientId(recordedBuyerUserId);
+        var returned = normalizeRecipientId(platformBuyerUserId);
+        if (recorded == null || recorded.isBlank() || returned == null || returned.isBlank()) {
+            throw new BuyerVerificationException(com.yuzhanggui.service.delivery.OrderLookupHealth.Outcome.BUYER_MISSING);
+        }
+        if (!recorded.equals(returned)) {
+            throw new BuyerVerificationException(com.yuzhanggui.service.delivery.OrderLookupHealth.Outcome.BUYER_MISMATCH);
+        }
+        return recorded;
+    }
+
+    private static final class BuyerVerificationException extends IllegalStateException {
+        private final com.yuzhanggui.service.delivery.OrderLookupHealth.Outcome outcome;
+        private BuyerVerificationException(com.yuzhanggui.service.delivery.OrderLookupHealth.Outcome outcome) {
+            super(BUYER_VERIFICATION_PENDING_PREFIX + outcome.description());
+            this.outcome = outcome;
+        }
     }
     private static String normalizeRecipientId(String userId) {
         return userId == null ? "" : userId.replace("@goofish", "").trim();
@@ -1258,12 +1282,10 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
             try {
                 OrderDetailFetcher.OrderDetailInfo orderDetail = orderDetailFetcher.fetch(
                         xianyuAccountId, record.getXyGoodsId(), orderId);
-                record = persistOrderDetailAndReload(record, record.getXyGoodsId(), orderDetail);
-                String xyGoodsId = firstNonBlank(record.getXyGoodsId(),
-                        orderDetail == null ? null : orderDetail.xyGoodsId);
-                String verifiedBuyerId = requireVerifiedBuyerRecipientId(record.getBuyerUserId(),
-                        orderDetail == null ? null : orderDetail.buyerUserId);
+                String verifiedBuyerId = verifyRecordedBuyer(xianyuAccountId, record.getBuyerUserId(), orderDetail);
                 String toId = requireExternalBuyerRecipientId(xianyuAccountId, verifiedBuyerId);
+                record = persistOrderDetailAndReload(record, record.getXyGoodsId(), orderDetail);
+                String xyGoodsId = firstNonBlank(record.getXyGoodsId(), orderDetail.xyGoodsId);
                 String sId = firstNonBlank(record.getSid(), verifiedBuyerId + "@goofish");
                 String cid = sId.replace("@goofish", "");
 

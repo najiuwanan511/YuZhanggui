@@ -174,7 +174,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
         return credentialUpdateCoordinator.withAccountLock(accountId, () -> {
             var before = connectionIncidents.get(accountId);
             try {
-                String token = getAccessTokenWithRetry(accountId, 0);
+                String token = getAccessTokenWithRetry(accountId, 0, true);
                 if (token == null || token.isBlank()) {
                     connectionIncidents.recordIfUnchanged(accountId, before, TOKEN_REFRESH, TOKEN_UNAVAILABLE);
                 }
@@ -219,7 +219,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
      * @param retryCount 当前重试次数
      * @return accessToken
      */
-    private String getAccessTokenWithRetry(Long accountId, int retryCount) {
+    private String getAccessTokenWithRetry(Long accountId, int retryCount, boolean allowCookieRecovery) {
         try {
             // 0. 检查是否正在等待验证
             if (pendingCaptchaAccounts.containsKey(accountId)) {
@@ -331,7 +331,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                 if (!httpResponse.isSuccessful()) {
                     connectionIncidents.record(accountId, TOKEN_REFRESH, PLATFORM_HTTP_ERROR);
                     log.error("【账号{}】获取accessToken失败：HTTP {}", accountId, httpResponse.code());
-                    return handleTokenFailure(accountId, retryCount, null, "HTTP " + httpResponse.code());
+                    return handleTokenFailure(accountId, retryCount, null, "HTTP " + httpResponse.code(), allowCookieRecovery);
                 }
 
                 String responseBody = httpResponse.body() != null ? httpResponse.body().string() : "";
@@ -357,7 +357,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
 
                 if (responseBody == null || responseBody.isEmpty()) {
                     log.error("【账号{}】获取accessToken失败：响应为空", accountId);
-                    return handleTokenFailure(accountId, retryCount, null, "响应为空");
+                    return handleTokenFailure(accountId, retryCount, null, "响应为空", allowCookieRecovery);
                 }
 
                 // 11. 解析响应
@@ -416,7 +416,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                                 log.info("【账号{}】浏览器已回收验证凭证，重新请求 Token 确认平台结果", accountId);
                                 clearCaptchaWait(accountId);
                                 clearToken(accountId);
-                                return getAccessTokenWithRetry(accountId, retryCount + 1);
+                                return getAccessTokenWithRetry(accountId, retryCount + 1, allowCookieRecovery);
                             }
 
                             rememberCaptchaRequirement(accountId, captchaUrl, "获取WebSocket Token时平台要求安全验证");
@@ -438,7 +438,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                 log.error("【账号{}】获取accessToken失败：接口未返回可用Token（响应内容已隐藏）", accountId);
 
                 // Token获取失败，进入失败处理流程
-                return handleTokenFailure(accountId, retryCount, responseBody, "Token API调用失败");
+                return handleTokenFailure(accountId, retryCount, responseBody, "Token API调用失败", allowCookieRecovery);
             }
 
         } catch (CaptchaRequiredException e) {
@@ -488,7 +488,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
      * 3. retry_count >= 2时，调用hasLogin刷新Cookie，成功后重置retry_count重新获取token
      * 4. 检测风控（RGV587_ERROR或"被挤爆啦"），提示用户手动处理
      */
-    private String handleTokenFailure(Long accountId, int retryCount, String response, String reason) {
+    private String handleTokenFailure(Long accountId, int retryCount, String response, String reason, boolean allowCookieRecovery) {
 
         // 检测风控（参考Python实现）
         boolean isRiskControl = response != null && (
@@ -528,9 +528,10 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                 Thread.currentThread().interrupt();
             }
 
-            return getAccessTokenWithRetry(accountId, retryCount + 1);
+            return getAccessTokenWithRetry(accountId, retryCount + 1, allowCookieRecovery);
         }
 
+        if (!allowCookieRecovery) return null;
         log.warn("【账号{}】Token获取重试已达上限，尝试通过hasLogin刷新Cookie...", accountId);
         return refreshTokenViaHasLogin(accountId, 0);
     }
@@ -584,7 +585,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                     log.info("【账号{}】hasLogin后已读取最新Cookie，长度: {}（敏感值已隐藏）",
                             accountId, newCookieStr.length());
                     // 重置retryCount为0，重新开始获取token流程
-                    return getAccessTokenWithRetry(accountId, 0);
+                    return getAccessTokenWithRetry(accountId, 0, false);
                 } else {
                     log.error("【账号{}】hasLogin后获取刷新后的Cookie失败", accountId);
                 }
@@ -871,6 +872,10 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
             boolean cookieRefreshed = cookieRefreshService.refreshCookie(accountId);
             if (!cookieRefreshed) {
                 var incident = connectionIncidents.get(accountId);
+                if (incident != null && incident != beforeCookie && incident.reason() == COOKIE_MISSING) {
+                    updateRenewalStatus(accountId, "REAUTH_REQUIRED", "尚无可用的登录凭证，请重新扫码", null);
+                    return;
+                }
                 if (incident != null && incident != beforeCookie && incident.reason() == VERIFICATION_REQUIRED) {
                     updateRenewalStatus(accountId, "VERIFICATION_REQUIRED", "平台要求安全验证，自动重试已停止", null);
                     return;

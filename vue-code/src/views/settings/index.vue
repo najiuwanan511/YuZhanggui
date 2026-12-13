@@ -242,7 +242,7 @@ async function handleSaveLogRetention() {
       logRetentionConfigured.value = true
       logRetentionLoaded.value = true
       const result = res.data
-      toast.success(`日志保留设置已保存，已清理 ${result?.fileLogDirectoriesDeleted || 0} 个日志目录和 ${result?.operationLogsDeleted || 0} 条操作日志`)
+      toast.success(`日志保留设置已保存，已清理 ${result?.fileLogDirectoriesDeleted || 0} 个日志分段和 ${result?.operationLogsDeleted || 0} 条操作日志`)
     }
   } catch (e) {
     console.error('保存日志保留设置失败:', e)
@@ -1151,7 +1151,7 @@ function handleBackupMenuEnter() {
         <div class="settings__section settings__section--first">
           <div class="settings__section-title">项目日志保留时间</div>
           <p class="settings__desc">
-            选择后会立即清理超过保留时间的项目日志，并在每天凌晨 3:30 自动清理一次。
+            保存后会立即清理过期日志，之后默认每小时清理一次。文件按小时分段，以分段内最新文件时间判断是否过期。
             清理范围包括应用运行日志和操作日志，不会删除飞牛系统或其他应用的日志。
           </p>
           <div class="settings__retention-options">

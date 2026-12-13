@@ -12,9 +12,6 @@ import java.util.concurrent.ScheduledExecutorService;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -43,12 +40,12 @@ class WebSocketCaptchaPauseTest {
         ReflectionTestUtils.invokeMethod(service, "scheduleTokenRefreshRetry", 7L);
 
         verifyNoInteractions(scheduler);
-        verify(tokenService, never()).clearToken(7L);
+        verify(tokenService, never()).refreshToken(7L);
     }
 
     @Test
     void captchaExceptionDoesNotScheduleFiveMinuteRetry() {
-        WebSocketServiceImpl service = org.mockito.Mockito.spy(new WebSocketServiceImpl());
+        WebSocketServiceImpl service = new WebSocketServiceImpl();
         WebSocketTokenService tokenService = mock(WebSocketTokenService.class);
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
         XianyuAccountMapper accountMapper = mock(XianyuAccountMapper.class);
@@ -61,9 +58,8 @@ class WebSocketCaptchaPauseTest {
         when(tokenService.isCaptchaPending(7L)).thenReturn(false);
         when(tokenService.isSessionRenewalPending(7L)).thenReturn(false);
         when(config.getTokenRetryInterval()).thenReturn(300);
-        doReturn(false).when(service).stopWebSocket(7L);
-        doThrow(new CaptchaRequiredException("https://h5api.m.goofish.com/punish"))
-                .when(service).startWebSocket(7L);
+        when(tokenService.refreshToken(7L))
+                .thenThrow(new CaptchaRequiredException("https://example.test/verification"));
 
         ReflectionTestUtils.setField(service, "tokenService", tokenService);
         ReflectionTestUtils.setField(service, "xianyuAccountMapper", accountMapper);
@@ -72,7 +68,7 @@ class WebSocketCaptchaPauseTest {
 
         ReflectionTestUtils.invokeMethod(service, "refreshTokenAndReconnect", 7L);
 
-        verify(tokenService).clearToken(7L);
+        verify(tokenService).refreshToken(7L);
         verify(scheduler, never()).schedule(any(Runnable.class), anyLong(), any(java.util.concurrent.TimeUnit.class));
     }
 }

@@ -818,14 +818,14 @@ public class WebSocketServiceImpl implements WebSocketService {
         try {
             log.info("【账号{}】开始刷新Token并重连...", accountId);
             
-            // 停止当前连接
+            // Fetch the replacement first. A transient request failure must not tear down a live socket.
+            String newToken = tokenService.refreshToken(accountId);
+            if (newToken == null || newToken.isBlank()) {
+                scheduleTokenRefreshRetry(accountId);
+                return;
+            }
             stopWebSocket(accountId);
-            
-            // 清除旧Token
-            tokenService.clearToken(accountId);
-            
-            // 重新启动连接（会自动获取新Token）
-            boolean success = startWebSocket(accountId);
+            boolean success = startWebSocketWithToken(accountId, newToken);
             
             if (success) {
                 // 重置重连计数

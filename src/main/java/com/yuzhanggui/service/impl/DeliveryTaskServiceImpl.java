@@ -135,10 +135,10 @@ public class DeliveryTaskServiceImpl implements DeliveryTaskService {
         int threshold = Math.max(1, maxVerificationDeferrals);
         int consecutive = Math.min(threshold + 1, buyerVerificationDeferrals.getOrDefault(taskId, 0) + 1);
         boolean slowRetry = consecutive >= threshold;
-        if (slowRetry) {
-            safeReason = "订单详情暂时无法核验，卡密未发送；30分钟后自动重试，更新账号Cookie后提前恢复。 " + safeReason;
-            safeReason = safeReason.substring(0, Math.min(safeReason.length(), 500));
-        }
+        safeReason = safeReason.replaceFirst("^BUYER_VERIFICATION_PENDING: ", "");
+        safeReason = "发货前核验未通过，卡密未发送。原因：" + safeReason
+                + "。已安排 " + (slowRetry ? 30 : 5) + " 分钟后重新核验。";
+        safeReason = safeReason.substring(0, Math.min(safeReason.length(), 500));
         int updated = slowRetry
                 ? orderMapper.deferBuyerVerificationRecoveryTask(taskId, workerId, safeReason)
                 : orderMapper.deferBuyerVerificationTask(taskId, workerId, safeReason);

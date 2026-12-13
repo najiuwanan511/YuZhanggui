@@ -31,6 +31,10 @@ public class WebSocketController {
             new com.yuzhanggui.service.impl.ConnectionIncidents();
 
     @Autowired
+    private com.yuzhanggui.service.delivery.OrderLookupHealth orderLookupHealth =
+            new com.yuzhanggui.service.delivery.OrderLookupHealth();
+
+    @Autowired
     private WebSocketService webSocketService;
 
     /**
@@ -457,6 +461,11 @@ public class WebSocketController {
                 respDTO.setLastFailureStage(incident.stage().name());
                 respDTO.setLastFailureReason(incident.reason().name());
                 respDTO.setLastFailureAt(incident.at());
+            }
+            var orderLookup = orderLookupHealth.get(reqDTO.getXianyuAccountId());
+            if (orderLookup != null) {
+                respDTO.setOrderLookupOutcome(orderLookup.outcome().name());
+                respDTO.setOrderLookupCheckedAt(orderLookup.checkedAt());
             }
             boolean captchaPending = webSocketTokenService.isCaptchaPending(reqDTO.getXianyuAccountId());
             if (!captchaPending) {
@@ -1076,6 +1085,8 @@ public class WebSocketController {
         private String lastFailureStage;
         private String lastFailureReason;
         private Long lastFailureAt;
+        private String orderLookupOutcome;
+        private Long orderLookupCheckedAt;
         private Boolean captchaRequired;
         private String captchaUrl;
         private Boolean captchaRemoteEnabled;

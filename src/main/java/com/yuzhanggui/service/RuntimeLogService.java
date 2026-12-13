@@ -9,20 +9,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
 import java.util.Comparator;
+import java.util.ArrayDeque;
 import java.util.List;
-import java.util.stream.Stream;
 
 /**
  * Provides a small, read-only window into the application's current runtime log.
  *
- * <p>The logback configuration writes aggregate logs below
- * {@code ./logs/yyyy-MM-dd/all.log}. The most recently modified log file is
- * selected because a long-running application can keep writing to its startup
- * date folder. Only the end of that file is read so the dashboard remains
- * responsive even when a log file is large.</p>
+ * <p>Reads recent aggregate chunks, including across an hourly rollover.
+ * The total byte and line budgets are fixed so polling stays bounded.</p>
  */
 @Service
 public class RuntimeLogService {
@@ -34,37 +29,46 @@ public class RuntimeLogService {
 
     public RuntimeLogTail tail(Integer requestedLines) {
         int lineLimit = normalizeLineLimit(requestedLines);
-        Path logFile = resolveActiveLogFile();
-
-        if (!Files.isRegularFile(logFile)) {
+        Path logHome = ProjectLogFiles.root();
+        var recent = new ArrayDeque<String>();
+        int remainingBytes = MAX_READ_BYTES;
+        boolean found = false;
+        try {
+            Comparator<Path> byTime = Comparator.comparingLong(this::lastModifiedMillis)
+                    .thenComparing(file -> file.getParent().toString())
+                    .thenComparingLong(RuntimeLogService::partNumber).reversed();
+            for (String date : ProjectLogFiles.dates()) {
+                var chunks = ProjectLogFiles.filesForDay(logHome.resolve(date)).stream()
+                        .filter(file -> file.getFileName().toString().startsWith("all."))
+                        .sorted(byTime).toList();
+                for (Path chunk : chunks) {
+                    if (remainingBytes <= 0 || recent.size() >= lineLimit) break;
+                    try {
+                        var tail = readLastLines(chunk, lineLimit - recent.size(), remainingBytes);
+                        found = true;
+                        remainingBytes -= tail.bytes();
+                        for (String line : tail.lines().reversed()) recent.addFirst(line);
+                    } catch (java.nio.file.NoSuchFileException ignored) {
+                        // Retention can remove an old segment between listing and opening it.
+                    }
+                }
+                if (remainingBytes <= 0 || recent.size() >= lineLimit) break;
+            }
+        } catch (IOException exception) {
+            if (!found) return new RuntimeLogTail(List.of(), false, "暂时无法读取运行日志，请稍后刷新重试。");
+        }
+        if (!found) {
             return new RuntimeLogTail(List.of(), false, "当前暂无运行日志，应用产生运行记录后会显示在这里。");
         }
-
-        try {
-            List<String> lines = readLastLines(logFile, lineLimit);
-            String message = lines.isEmpty() ? "当前暂无运行日志。" : "";
-            return new RuntimeLogTail(lines, true, message);
-        } catch (IOException exception) {
-            return new RuntimeLogTail(List.of(), false, "暂时无法读取运行日志，请稍后刷新重试。");
-        }
+        return new RuntimeLogTail(List.copyOf(recent), true, recent.isEmpty() ? "当前暂无运行日志。" : "");
     }
 
-    private Path resolveActiveLogFile() {
-        String dateFolder = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE);
-        Path logHome = Path.of(System.getProperty("user.dir"), "logs");
-        Path currentDayLog = logHome.resolve(dateFolder).resolve("all.log");
-        if (!Files.isDirectory(logHome)) {
-            return currentDayLog;
-        }
-
-        try (Stream<Path> paths = Files.list(logHome)) {
-            return paths
-                    .map(path -> path.resolve("all.log"))
-                    .filter(Files::isRegularFile)
-                    .max(Comparator.comparingLong(this::lastModifiedMillis))
-                    .orElse(currentDayLog);
-        } catch (IOException exception) {
-            return currentDayLog;
+    private static long partNumber(Path path) {
+        String[] parts = path.getFileName().toString().split("[.]");
+        try {
+            return parts.length == 3 ? Long.parseLong(parts[1]) : 0;
+        } catch (NumberFormatException ignored) {
+            return 0;
         }
     }
 
@@ -76,14 +80,16 @@ public class RuntimeLogService {
         }
     }
 
-    private List<String> readLastLines(Path logFile, int lineLimit) throws IOException {
-        try (FileChannel channel = FileChannel.open(logFile, StandardOpenOption.READ)) {
+    private record ChunkTail(List<String> lines, int bytes) {}
+
+    private ChunkTail readLastLines(Path logFile, int lineLimit, int byteBudget) throws IOException {
+        try (FileChannel channel = FileChannel.open(logFile, StandardOpenOption.READ, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             long fileSize = channel.size();
             if (fileSize == 0) {
-                return List.of();
+                return new ChunkTail(List.of(), 0);
             }
 
-            long startPosition = Math.max(0, fileSize - MAX_READ_BYTES);
+            long startPosition = Math.max(0, fileSize - byteBudget);
             ByteBuffer buffer = ByteBuffer.allocate((int) (fileSize - startPosition));
             channel.position(startPosition);
             while (buffer.hasRemaining() && channel.read(buffer) != -1) {
@@ -99,7 +105,7 @@ public class RuntimeLogService {
 
             List<String> allLines = content.lines().toList();
             int fromIndex = Math.max(0, allLines.size() - lineLimit);
-            return List.copyOf(allLines.subList(fromIndex, allLines.size()));
+            return new ChunkTail(List.copyOf(allLines.subList(fromIndex, allLines.size())), buffer.capacity());
         }
     }
 

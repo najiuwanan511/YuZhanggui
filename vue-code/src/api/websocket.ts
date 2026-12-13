@@ -23,6 +23,8 @@ export interface WebSocketStatus {
   lastFailureStage?: string;
   lastFailureReason?: string;
   lastFailureAt?: number | string;
+  orderLookupOutcome?: string;
+  orderLookupCheckedAt?: number | string;
   captchaRequired?: boolean;
   captchaUrl?: string;
   captchaRemoteEnabled?: boolean;

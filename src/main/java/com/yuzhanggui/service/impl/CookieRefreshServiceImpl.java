@@ -252,7 +252,7 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                                     .eq(XianyuCookie::getXianyuAccountId, accountId)
                                     .set(XianyuCookie::getCookieStatus, 3) // 3表示失效（风控）
                     );
-                    markAccountAsCookieRefreshAbnormal(accountId, "hasLogin触发平台安全验证");
+                    markAccountAsVerificationRequired(accountId);
 
                     // 记录操作日志
                     operationLogService.log(accountId,
@@ -406,8 +406,7 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                 boolean success = doCheckLoginStatus(accountId, true); // 主动刷新，记录日志
                 var failure = connectionIncidents.get(accountId);
                 if (!success && (Thread.currentThread().isInterrupted()
-                        || (failure != null && failure != before
-                        && failure.reason() == ConnectionIncidents.Reason.VERIFICATION_REQUIRED))) {
+                        || (failure != null && failure != before && skipBrowserFallback(failure.reason())))) {
                     return false;
                 }
                 if (!success) {
@@ -436,14 +435,13 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                             String.valueOf(accountId),
                             null, null, null, null);
                 } else {
-                    log.error("【账号{}】❌ Cookie刷新失败，需要手动更新", accountId);
-                    markAccountAsCookieRefreshAbnormal(accountId, "hasLogin和浏览器兜底刷新均失败，需要手动处理Cookie");
+                    log.warn("【账号{}】Cookie刷新未成功，账号启用状态不变", accountId);
 
                     // 记录操作日志
                     operationLogService.log(accountId,
                             OperationConstants.Type.REFRESH,
                             OperationConstants.Module.COOKIE,
-                            "Cookie刷新失败，需要手动更新，账号已标记为异常待处理",
+                            "Cookie刷新未成功，账号启用状态不变",
                             OperationConstants.Status.FAIL,
                             OperationConstants.TargetType.COOKIE,
                             String.valueOf(accountId),
@@ -453,22 +451,30 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                 return success;
 
             } catch (Exception e) {
-                log.error("【账号{}】刷新Cookie失败", accountId, e);
-                markAccountAsCookieRefreshAbnormal(accountId, "刷新Cookie异常: " + e.getMessage());
+                var reason = ConnectionIncidents.failureReason(e);
+                connectionIncidents.record(accountId, ConnectionIncidents.Stage.COOKIE_RENEWAL, reason);
+                log.warn("【账号{}】刷新Cookie异常: type={}", accountId, e.getClass().getSimpleName());
 
                 // 记录操作日志
                 operationLogService.log(accountId,
                         OperationConstants.Type.REFRESH,
                         OperationConstants.Module.COOKIE,
-                        "刷新Cookie异常: " + e.getMessage(),
+                        "刷新Cookie异常",
                         OperationConstants.Status.FAIL,
                         OperationConstants.TargetType.COOKIE,
                         String.valueOf(accountId),
-                        null, null, e.getMessage(), null);
+                        null, null, reason.name(), null);
 
                 return false;
             }
         });
+    }
+
+    private static boolean skipBrowserFallback(ConnectionIncidents.Reason reason) {
+        return switch (reason) {
+            case VERIFICATION_REQUIRED, COOKIE_MISSING, NETWORK_TIMEOUT, NETWORK_FAILURE, PLATFORM_HTTP_ERROR -> true;
+            default -> false;
+        };
     }
 
     @Override
@@ -687,11 +693,11 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
         );
         if (cookie == null || cookie.getCookieText() == null || cookie.getCookieText().isBlank()) {
             log.warn("【账号{}】浏览器兜底刷新失败，未找到可用Cookie", accountId);
-            markAccountAsCookieRefreshAbnormal(accountId, "浏览器兜底刷新失败：未找到可用Cookie");
+
             operationLogService.log(accountId,
                     OperationConstants.Type.REFRESH,
                     OperationConstants.Module.COOKIE,
-                    "浏览器兜底刷新Cookie失败，账号已标记为异常待处理",
+                    "浏览器兜底刷新Cookie失败",
                     OperationConstants.Status.FAIL,
                     OperationConstants.TargetType.COOKIE,
                     String.valueOf(accountId),
@@ -702,11 +708,11 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
         Map<String, String> existingCookies = XianyuSignUtils.parseCookies(cookie.getCookieText());
         if (existingCookies.isEmpty()) {
             log.warn("【账号{}】浏览器兜底刷新失败，Cookie内容为空", accountId);
-            markAccountAsCookieRefreshAbnormal(accountId, "浏览器兜底刷新失败：Cookie内容为空");
+
             operationLogService.log(accountId,
                     OperationConstants.Type.REFRESH,
                     OperationConstants.Module.COOKIE,
-                    "浏览器兜底刷新Cookie失败，账号已标记为异常待处理",
+                    "浏览器兜底刷新Cookie失败",
                     OperationConstants.Status.FAIL,
                     OperationConstants.TargetType.COOKIE,
                     String.valueOf(accountId),
@@ -745,11 +751,11 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                 String refreshedCookieText = buildCookieText(refreshedCookies);
                 if (refreshedCookieText.isBlank()) {
                     log.warn("【账号{}】浏览器兜底刷新未获取到新的Cookie", accountId);
-                    markAccountAsCookieRefreshAbnormal(accountId, "浏览器兜底刷新失败：浏览器未返回Cookie");
+
                     operationLogService.log(accountId,
                             OperationConstants.Type.REFRESH,
                             OperationConstants.Module.COOKIE,
-                            "浏览器兜底刷新Cookie失败，账号已标记为异常待处理",
+                            "浏览器兜底刷新Cookie失败",
                             OperationConstants.Status.FAIL,
                             OperationConstants.TargetType.COOKIE,
                             String.valueOf(accountId),
@@ -758,6 +764,12 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                 }
 
                 Map<String, String> refreshedCookieMap = XianyuSignUtils.parseCookies(refreshedCookieText);
+                String previousUnb = existingCookies.get("unb");
+                if (previousUnb == null || previousUnb.isBlank()
+                        || !previousUnb.equals(refreshedCookieMap.get("unb"))) {
+                    log.warn("【账号{}】兜底刷新后的凭证身份不一致，未保存", accountId);
+                    return false;
+                }
                 String newMh5Tk = refreshedCookieMap.get("_m_h5_tk");
 
                 cookieMapper.update(null,
@@ -783,11 +795,11 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
             }
         } catch (Exception e) {
             log.error("【账号{}】浏览器兜底刷新Cookie失败", accountId, e);
-            markAccountAsCookieRefreshAbnormal(accountId, "浏览器兜底刷新异常: " + e.getMessage());
+
             operationLogService.log(accountId,
                     OperationConstants.Type.REFRESH,
                     OperationConstants.Module.COOKIE,
-                    "浏览器兜底刷新Cookie失败，账号已标记为异常待处理",
+                    "浏览器兜底刷新Cookie失败",
                     OperationConstants.Status.FAIL,
                     OperationConstants.TargetType.COOKIE,
                     String.valueOf(accountId),
@@ -796,54 +808,11 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
         }
     }
 
-    private void markAccountAsCookieRefreshAbnormal(Long accountId, String reason) {
-        try {
-            XianyuAccount account = accountMapper.selectById(accountId);
-            if (account == null) {
-                operationLogService.log(accountId,
-                        OperationConstants.Type.UPDATE,
-                        OperationConstants.Module.ACCOUNT,
-                        "Cookie刷新失败后更新账号状态失败",
-                        OperationConstants.Status.FAIL,
-                        OperationConstants.TargetType.ACCOUNT,
-                        String.valueOf(accountId),
-                        null, null, "账号不存在，原因: " + reason, null);
-                return;
-            }
-            if (Objects.equals(account.getStatus(), -2)) {
-                operationLogService.log(accountId,
-                        OperationConstants.Type.UPDATE,
-                        OperationConstants.Module.ACCOUNT,
-                        "Cookie刷新失败，账号已处于异常待处理状态",
-                        OperationConstants.Status.PARTIAL,
-                        OperationConstants.TargetType.ACCOUNT,
-                        String.valueOf(accountId),
-                        null, null, reason, null);
-                return;
-            }
-
-            account.setStatus(-2);
-            accountMapper.updateById(account);
-            log.warn("【账号{}】浏览器兜底刷新失败后，账号状态已更新为-2（异常待处理）", accountId);
-            operationLogService.log(accountId,
-                    OperationConstants.Type.UPDATE,
-                    OperationConstants.Module.ACCOUNT,
-                    "Cookie刷新失败，账号状态已标记为异常待处理(-2)",
-                    OperationConstants.Status.SUCCESS,
-                    OperationConstants.TargetType.ACCOUNT,
-                    String.valueOf(accountId),
-                    null, null, reason, null);
-        } catch (Exception e) {
-            log.error("【账号{}】Cookie刷新失败后更新账号状态异常", accountId, e);
-            operationLogService.log(accountId,
-                    OperationConstants.Type.UPDATE,
-                    OperationConstants.Module.ACCOUNT,
-                    "Cookie刷新失败后更新账号状态异常",
-                    OperationConstants.Status.FAIL,
-                    OperationConstants.TargetType.ACCOUNT,
-                    String.valueOf(accountId),
-                    null, null, e.getMessage(), null);
-        }
+    private void markAccountAsVerificationRequired(Long accountId) {
+        accountMapper.update(null, new LambdaUpdateWrapper<XianyuAccount>()
+                .eq(XianyuAccount::getId, accountId)
+                .eq(XianyuAccount::getStatus, 1)
+                .set(XianyuAccount::getStatus, -2));
     }
 
     private List<Cookie> buildBrowserCookies(Map<String, String> cookieMap) {

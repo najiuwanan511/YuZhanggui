@@ -67,6 +67,23 @@ class WebSocketRecoverySchedulingTest {
     }
 
     @Test
+    void transientTokenFailureKeepsExistingSocketAndQueuesRetry() {
+        var client = mock(com.yuzhanggui.websocket.XianyuWebSocketClient.class);
+        @SuppressWarnings("unchecked")
+        var clients = (Map<Long, com.yuzhanggui.websocket.XianyuWebSocketClient>)
+                ReflectionTestUtils.getField(service, "webSocketClients");
+        clients.put(7L, client);
+        when(tokens.refreshToken(7L)).thenReturn(null);
+
+        ReflectionTestUtils.invokeMethod(service, "refreshTokenAndReconnect", 7L);
+
+        verify(tokens).refreshToken(7L);
+        verify(service, never()).stopWebSocket(7L);
+        assertSame(client, clients.get(7L));
+        assertEquals(1, timers.size());
+    }
+
+    @Test
     void periodicTokenWorkQueuedBeforeCredentialUpdateDoesNotReconnectTheAccount() throws Exception {
         ReflectionTestUtils.invokeMethod(service, "scheduleTokenRefreshByExpiry", 7L);
         timers.remove().run();
@@ -178,17 +195,22 @@ class WebSocketRecoverySchedulingTest {
     void tokenRetryAlsoRunsOffSchedulerAndCanBeCancelledWhileQueued() throws Exception {
         ReflectionTestUtils.invokeMethod(service, "scheduleTokenRefreshRetry", 7L);
         timers.remove().run();
-        verify(tokens, never()).clearToken(7L);
+        verify(tokens, never()).refreshToken(7L);
         service.stopWebSocket(7L);
         runWorker();
-        verify(tokens, never()).clearToken(7L);
+        verify(tokens, never()).refreshToken(7L);
         assertTrue(timers.isEmpty());
 
+        when(tokens.refreshToken(7L)).thenReturn("fixture-token");
+        doReturn(true).when(service).startWebSocketWithToken(7L, "fixture-token");
         ReflectionTestUtils.invokeMethod(service, "scheduleTokenRefreshRetry", 7L);
         timers.remove().run();
         runWorker();
-        verify(tokens).clearToken(7L);
-        verify(service).startWebSocket(7L);
+        var sequence = inOrder(tokens, service);
+        sequence.verify(tokens).refreshToken(7L);
+        sequence.verify(service).stopWebSocket(7L);
+        sequence.verify(service).startWebSocketWithToken(7L, "fixture-token");
+        assertTrue(timers.isEmpty());
     }
 
     @Test

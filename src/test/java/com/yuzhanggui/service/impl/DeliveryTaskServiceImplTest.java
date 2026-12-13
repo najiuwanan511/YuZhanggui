@@ -67,11 +67,12 @@ class DeliveryTaskServiceImplTest {
         XianyuGoodsOrderMapper orderMapper = mock(XianyuGoodsOrderMapper.class);
         DeliveryTaskServiceImpl service = new DeliveryTaskServiceImpl(orderMapper);
         String reason = "BUYER_VERIFICATION_PENDING: recipient not verified";
-        when(orderMapper.deferBuyerVerificationTask(3L, "worker-a", reason)).thenReturn(1);
+        String expected = "发货前核验未通过，卡密未发送。原因：recipient not verified。已安排 5 分钟后重新核验。";
+        when(orderMapper.deferBuyerVerificationTask(3L, "worker-a", expected)).thenReturn(1);
 
         service.deferBuyerVerification(3L, "worker-a", reason);
 
-        verify(orderMapper).deferBuyerVerificationTask(3L, "worker-a", reason);
+        verify(orderMapper).deferBuyerVerificationTask(3L, "worker-a", expected);
         verify(orderMapper, never()).retryOrFailTask(
                 org.mockito.ArgumentMatchers.anyLong(),
                 org.mockito.ArgumentMatchers.anyString(),

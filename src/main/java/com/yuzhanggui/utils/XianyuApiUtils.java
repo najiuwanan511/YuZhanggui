@@ -264,7 +264,8 @@ public class XianyuApiUtils {
 
             return new ApiCallResultWithHeaders(
                 result != null ? result.getBody() : null,
-                result != null ? result.getHeaders() : null
+                result != null ? result.getHeaders() : null,
+                result != null ? result.getFailure() : null
             );
 
         } catch (Exception e) {
@@ -279,11 +280,19 @@ public class XianyuApiUtils {
     public static class ApiCallResultWithHeaders {
         private final String body;
         private final Map<String, List<String>> headers;
+        private final HttpClientUtils.HttpFailure failure;
 
         public ApiCallResultWithHeaders(String body, Map<String, List<String>> headers) {
+            this(body, headers, null);
+        }
+
+        public ApiCallResultWithHeaders(String body, Map<String, List<String>> headers, HttpClientUtils.HttpFailure failure) {
             this.body = body;
             this.headers = headers;
+            this.failure = failure;
         }
+
+        public HttpClientUtils.HttpFailure getFailure() { return failure; }
 
         public String getBody() {
             return body;

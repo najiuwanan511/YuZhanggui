@@ -1,7 +1,7 @@
 package com.yuzhanggui.service.delivery;
 
 import com.yuzhanggui.service.AccountService;
-import com.yuzhanggui.service.GoodsSkuService;
+import com.yuzhanggui.service.delivery.OrderLookupHealth.Outcome;
 import com.yuzhanggui.service.Mh5tkRefreshResult;
 import com.yuzhanggui.service.TokenRefreshService;
 import com.yuzhanggui.utils.XianyuApiCallUtils;
@@ -35,6 +35,11 @@ public class OrderDetailFetcher {
     @Autowired
     private SkuResolver skuResolver;
 
+    @Autowired
+    private OrderLookupHealth orderLookupHealth = new OrderLookupHealth();
+
+    public record Lookup(OrderDetailInfo detail, Outcome outcome) {}
+
     /**
      * 订单详情信息
      */
@@ -61,15 +66,16 @@ public class OrderDetailFetcher {
      * @return 订单详情，null表示获取失败
      */
     public OrderDetailInfo fetch(Long accountId, String xyGoodsId, String orderId) {
-        if (orderId == null || orderId.isEmpty()) {
-            return null;
-        }
+        return lookup(accountId, xyGoodsId, orderId).detail();
+    }
+
+    public Lookup lookup(Long accountId, String xyGoodsId, String orderId) {
+        if (orderId == null || orderId.isBlank()) return new Lookup(null, Outcome.INCOMPLETE_RESPONSE);
         OrderDetailInfo info = new OrderDetailInfo();
         try {
             String cookieStr = accountService.getCookieByAccountId(accountId);
             if (cookieStr == null || cookieStr.isEmpty()) {
-                log.warn("【账号{}】未找到Cookie，无法获取订单详情", accountId);
-                return null;
+                return finish(accountId, orderId, null, Outcome.CREDENTIAL_MISSING);
             }
 
             Map<String, Object> dataMap = new HashMap<>();
@@ -78,37 +84,57 @@ public class OrderDetailFetcher {
             XianyuApiCallUtils.ApiCallResult result = fetchOrderDetailApi(accountId, dataMap, cookieStr, orderId);
 
             if (!result.isSuccess()) {
-                log.warn("【账号{}】获取订单详情失败: orderId={}, error={}", accountId, orderId, result.getErrorMessage());
-                return null;
+                return finish(accountId, orderId, null, switch (result.getFailure()) {
+                    case VERIFICATION_REQUIRED -> Outcome.VERIFICATION_REQUIRED;
+                    case TOKEN_EXPIRED -> Outcome.TOKEN_EXPIRED;
+                    case HTTP_ERROR -> Outcome.HTTP_ERROR;
+                    case NETWORK_TIMEOUT -> Outcome.NETWORK_TIMEOUT;
+                    case NETWORK_FAILURE -> Outcome.NETWORK_FAILURE;
+                    case CREDENTIAL_CHANGED -> Outcome.CREDENTIAL_CHANGED;
+                    case PLATFORM_ERROR -> Outcome.PLATFORM_ERROR;
+                    case INCOMPLETE_RESPONSE -> Outcome.INCOMPLETE_RESPONSE;
+                    case UNKNOWN -> Outcome.UNKNOWN;
+                });
             }
 
             Map<String, Object> responseData = result.extractData();
             if (responseData == null) {
-                log.warn("【账号{}】订单详情响应数据为空: orderId={}", accountId, orderId);
-                return null;
+                return finish(accountId, orderId, null, Outcome.INCOMPLETE_RESPONSE);
             }
 
             Object moduleObj = responseData.get("module");
             if (!(moduleObj instanceof Map)) {
-                log.warn("【账号{}】订单详情module为空: orderId={}", accountId, orderId);
-                return null;
+                return finish(accountId, orderId, null, Outcome.INCOMPLETE_RESPONSE);
             }
             @SuppressWarnings("unchecked")
             Map<String, Object> module = (Map<String, Object>) moduleObj;
 
+            if (module.get("merchantCommonData") instanceof Map<?, ?> common) {
+                Object returnedOrder = common.get("orderId");
+                if (returnedOrder != null && !String.valueOf(returnedOrder).isBlank()
+                        && !orderId.equals(String.valueOf(returnedOrder).trim())) {
+                    return finish(accountId, orderId, null, Outcome.ORDER_MISMATCH);
+                }
+            }
             parseBuyerInfo(module, info);
             parseCommonData(module, info);
             parseItemInfo(module, info);
             parsePriceInfo(module, info);
             parseSkuInfo(accountId, xyGoodsId, module, info);
 
-            log.info("【账号{}】订单详情解析完成: orderId={}, skuId={}, buyerUserName={}, goodsTitle={}, totalPrice={}, buyNum={}",
-                    accountId, orderId, info.skuId, info.buyerUserName, info.goodsTitle, info.totalPrice, info.buyNum);
-            return info;
+            return finish(accountId, orderId, info, info.buyerUserId == null || info.buyerUserId.isBlank()
+                    ? Outcome.BUYER_MISSING : Outcome.AVAILABLE);
         } catch (Exception e) {
-            log.warn("【账号{}】获取订单详情异常: orderId={}", accountId, orderId, e);
-            return null;
+            return finish(accountId, orderId, null, Outcome.UNKNOWN);
         }
+    }
+
+    private Lookup finish(Long accountId, String orderId, OrderDetailInfo detail, Outcome outcome) {
+        orderLookupHealth.record(accountId, outcome);
+        if (outcome != Outcome.AVAILABLE) {
+            log.warn("【账号{}】订单详情未通过核验: orderId={}, outcome={}", accountId, orderId, outcome);
+        }
+        return new Lookup(detail, outcome);
     }
 
     /**

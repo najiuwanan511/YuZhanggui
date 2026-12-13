@@ -78,6 +78,51 @@ class WebSocketTokenServiceImplRenewalTest {
     }
 
     @Test
+    void timeoutGetsASecondRenewalAttemptButPlatformVerificationStopsIt() {
+        var service = new WebSocketTokenServiceImpl();
+        var scheduler = mock(ScheduledExecutorService.class);
+        var cookies = mock(CookieRefreshService.class);
+        var sockets = mock(WebSocketService.class);
+        var accounts = mock(XianyuAccountMapper.class);
+        var incidents = new ConnectionIncidents();
+        var callbacks = new java.util.ArrayDeque<Runnable>();
+        var delays = new java.util.ArrayList<Long>();
+        var account = new XianyuAccount();
+        account.setId(7L);
+        account.setStatus(1);
+        when(accounts.selectById(7L)).thenReturn(account);
+        ReflectionTestUtils.setField(service, "connectionIncidents", incidents);
+        ReflectionTestUtils.setField(service, "webSocketScheduler", scheduler);
+        ReflectionTestUtils.setField(service, "operationLogService", mock(OperationLogService.class));
+        ReflectionTestUtils.setField(service, "cookieRefreshService", cookies);
+        ReflectionTestUtils.setField(service, "xianyuAccountMapper", accounts);
+        ReflectionTestUtils.setField(service, "webSocketService", sockets);
+        doAnswer(call -> {
+            callbacks.add(call.getArgument(0));
+            delays.add(call.getArgument(1));
+            return mock(ScheduledFuture.class);
+        }).when(scheduler).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.SECONDS));
+        when(cookies.refreshCookie(7L)).thenAnswer(call -> {
+            incidents.record(7L, ConnectionIncidents.Stage.COOKIE_RENEWAL, ConnectionIncidents.Reason.NETWORK_TIMEOUT);
+            return false;
+        }).thenAnswer(call -> {
+            incidents.record(7L, ConnectionIncidents.Stage.COOKIE_RENEWAL, ConnectionIncidents.Reason.VERIFICATION_REQUIRED);
+            return false;
+        });
+
+        ReflectionTestUtils.invokeMethod(service, "scheduleSessionExpiryRenewal", 7L);
+        callbacks.remove().run();
+        assertEquals(1, account.getStatus());
+        assertEquals("RETRY_WAIT", service.getRenewalStatus(7L).state());
+        assertEquals(300L, delays.get(1));
+        callbacks.remove().run();
+        assertEquals("VERIFICATION_REQUIRED", service.getRenewalStatus(7L).state());
+        assertTrue(callbacks.isEmpty());
+        verify(cookies, org.mockito.Mockito.times(2)).refreshCookie(7L);
+        org.mockito.Mockito.verifyNoInteractions(sockets);
+    }
+
+    @Test
     void sessionExpiryStartsPromptCoalescedRenewalAndReconnects() {
         WebSocketTokenServiceImpl service = new WebSocketTokenServiceImpl();
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);

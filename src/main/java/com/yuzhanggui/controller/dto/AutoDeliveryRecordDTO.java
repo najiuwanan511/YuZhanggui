@@ -72,6 +72,8 @@ public class AutoDeliveryRecordDTO {
     private String failReason;
 
     private String lastErrorMessage;
+    private String lastErrorCode;
+    private String nextRetryTime;
 
     private String tradeStatus;
 

@@ -360,6 +360,10 @@ public class OrderServiceImpl implements OrderService {
             result.put("totalPrice", order.getTotalPrice());
             result.put("buyNum", order.getBuyNum());
             result.put("deliveryStatus", order.getDeliveryStatus());
+            result.put("lastErrorCode", order.getLastErrorCode());
+            result.put("lastErrorMessage", order.getLastErrorMessage());
+            result.put("nextRetryTime", order.getNextRetryTime() == null ? null
+                    : order.getNextRetryTime().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
             result.put("tradeStatus", order.getTradeStatus());
             result.put("tradeStatusText", order.getTradeStatusText());
             return objectMapper.writeValueAsString(result);

@@ -29,6 +29,7 @@ export const renewalLabels = {
   RECONNECTING: '正在重新连接',
   SUCCESS: '最近续期成功',
   VERIFICATION_REQUIRED: '待人工验证',
+  REAUTH_REQUIRED: '待重新授权',
   REFRESH_FAILED: '续期失败',
   RECONNECT_FAILED: '重连失败',
 } as const
@@ -89,10 +90,33 @@ export function lastConnectionFailure(status?: WebSocketStatus | null) {
   return stage && reason && at ? { stage, reason, at } : null
 }
 
+export const orderLookupLabels = {
+  AVAILABLE: '可读取订单',
+  CREDENTIAL_MISSING: '缺少登录凭证',
+  TOKEN_EXPIRED: '订单接口令牌已过期',
+  VERIFICATION_REQUIRED: '平台要求人工验证',
+  CREDENTIAL_CHANGED: '凭证刚更新，等待重新读取',
+  NETWORK_TIMEOUT: '订单接口请求超时',
+  NETWORK_FAILURE: '订单接口网络异常',
+  HTTP_ERROR: '订单接口 HTTP 请求失败',
+  PLATFORM_ERROR: '平台未返回可用订单详情',
+  INCOMPLETE_RESPONSE: '订单详情返回不完整',
+  ORDER_MISMATCH: '返回的订单编号不一致',
+  BUYER_MISSING: '缺少可核对的买家身份',
+  BUYER_MISMATCH: '订单买家与原任务不一致',
+  UNKNOWN: '订单详情暂时无法核验',
+} as const
+
+export function lastOrderLookup(status?: WebSocketStatus | null) {
+  const outcome = allowlisted(orderLookupLabels, status?.orderLookupOutcome)
+  const checkedAt = timestamp(status?.orderLookupCheckedAt)
+  return outcome && checkedAt ? { outcome, checkedAt } : null
+}
+
 export function connectionDiagnostic(status: WebSocketStatus, checkedAt: number, stale: boolean) {
   const code = renewalCode(status.tokenRenewalState)
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     accountId: accountKey(status.xianyuAccountId),
     checkedAt: timestamp(checkedAt),
     stale,
@@ -103,5 +127,6 @@ export function connectionDiagnostic(status: WebSocketStatus, checkedAt: number,
     renewalNextRetryAt: timestamp(status.tokenRenewalNextRetryAt),
     verificationRequired: requiresVerification(status),
     lastFailure: lastConnectionFailure(status),
+    lastOrderLookup: lastOrderLookup(status),
   }
 }
