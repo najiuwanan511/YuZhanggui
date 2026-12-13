@@ -73,7 +73,10 @@ public class WebSocketServiceImpl implements WebSocketService {
     private NotificationChannelService notificationChannelService;
 
     @Autowired
-    private CredentialUpdateCoordinator credentialUpdateCoordinator;
+    private CredentialUpdateCoordinator credentialUpdateCoordinator = new com.yuzhanggui.service.impl.CredentialUpdateCoordinator();
+
+    @Autowired
+    private ConnectionIncidents connectionIncidents = new ConnectionIncidents();
 
     @Autowired(required = false)
     private OnlineUpdateMaintenanceService onlineUpdateMaintenanceService;
@@ -152,7 +155,8 @@ public class WebSocketServiceImpl implements WebSocketService {
 
     @Override
     public boolean startWebSocket(Long accountId) {
-        return startWebSocket(accountId, false);
+        return credentialUpdateCoordinator.withAccountLock(accountId,
+                () -> startWebSocket(accountId, false));
     }
 
     /**
@@ -162,6 +166,7 @@ public class WebSocketServiceImpl implements WebSocketService {
      * token request itself succeeds.
      */
     private boolean startWebSocket(Long accountId, boolean allowCredentialRecovery) {
+        var before = connectionIncidents.get(accountId);
         try {
             log.info("启动WebSocket连接: accountId={}", accountId);
             if (!isAccountActive(accountId)
@@ -227,12 +232,28 @@ public class WebSocketServiceImpl implements WebSocketService {
                 log.warn("Token获取期间凭证所属账号发生变化，终止本次连接: accountId={}", accountId);
                 return false;
             }
-            return connectWebSocket(accountId, currentCookie, deviceId, accessToken, unb);
+            boolean connected = connectWebSocket(accountId, currentCookie, deviceId, accessToken, unb);
+            if (!connected) connectionIncidents.recordIfUnchanged(accountId, before,
+                    ConnectionIncidents.Stage.RECONNECT, ConnectionIncidents.Reason.RECONNECT_FAILED);
+            return connected;
 
         } catch (com.yuzhanggui.exception.CaptchaRequiredException e) {
-            log.warn("启动WebSocket需要滑块验证: accountId={}, url={}", accountId, e.getCaptchaUrl());
+            log.warn("启动WebSocket需要人工安全验证: accountId={}", accountId);
             throw e; // 重新抛出，让Controller处理
         } catch (Exception e) {
+            var stage = ConnectionIncidents.Stage.RECONNECT;
+            var reason = ConnectionIncidents.Reason.RECONNECT_FAILED;
+            if (e instanceof com.yuzhanggui.exception.CookieNotFoundException) {
+                stage = ConnectionIncidents.Stage.COOKIE_CHECK;
+                reason = ConnectionIncidents.Reason.COOKIE_MISSING;
+            } else if (e instanceof com.yuzhanggui.exception.CookieExpiredException) {
+                stage = ConnectionIncidents.Stage.TOKEN_REFRESH;
+                reason = ConnectionIncidents.Reason.COOKIE_EXPIRED;
+            } else if (e instanceof com.yuzhanggui.exception.TokenInvalidException) {
+                stage = ConnectionIncidents.Stage.TOKEN_REFRESH;
+                reason = ConnectionIncidents.Reason.TOKEN_UNAVAILABLE;
+            }
+            connectionIncidents.recordIfUnchanged(accountId, before, stage, reason);
             log.error("启动WebSocket失败: accountId={}", accountId, e);
             return false;
         }
@@ -240,6 +261,11 @@ public class WebSocketServiceImpl implements WebSocketService {
 
     @Override
     public boolean startWebSocketWithToken(Long accountId, String accessToken) {
+        return credentialUpdateCoordinator.withAccountLock(accountId,
+                () -> startWebSocketWithTokenLocked(accountId, accessToken));
+    }
+
+    private boolean startWebSocketWithTokenLocked(Long accountId, String accessToken) {
         try {
             log.info("========== 使用手动Token启动WebSocket连接 ==========");
             log.info("【账号{}】accountId={}", accountId, accountId);
@@ -335,16 +361,13 @@ public class WebSocketServiceImpl implements WebSocketService {
             client.setMessageHandler(messageHandler);
             
             // 设置注册成功回调（保存Token）
-            final String finalAccessToken = accessToken;
-            client.setOnRegistrationSuccess(() -> {
-                log.info("【账号{}】注册成功回调被触发，开始保存Token到数据库", accountId);
-                tokenService.saveToken(accountId, finalAccessToken);
-                log.info("【账号{}】✅ Token已成功保存到数据库", accountId);
-            });
+            long generation = credentialUpdateCoordinator.generation(accountId);
+            client.setOnRegistrationSuccess(() -> withCurrentClient(accountId, client, generation,
+                    () -> tokenService.saveToken(accountId, accessToken)));
             
             // 设置Token失效回调（自动重连）
             // 参考Python: Token失效时设置connection_restart_flag=True，关闭WebSocket触发重连
-            client.setOnTokenExpired(() -> {
+            client.setOnTokenExpired(() -> withCurrentClient(accountId, client, generation, () -> {
                 log.warn("【账号{}】Token失效(401)，触发自动重连流程...", accountId);
                 try {
                     // 参考Python: 设置连接重启标志
@@ -371,8 +394,8 @@ public class WebSocketServiceImpl implements WebSocketService {
                     // 参考Python: 异常后外层while True会继续重试
                     scheduleReconnect(accountId, config.getReconnectDelay(), false);
                 }
-            });
-            
+            }));
+
             // 设置心跳响应回调（更新心跳响应时间）
             client.setOnHeartbeatResponse(() -> {
                 if (webSocketClients.get(accountId) == client) updateHeartbeatResponseTime(accountId);
@@ -509,6 +532,7 @@ public class WebSocketServiceImpl implements WebSocketService {
             }
 
             // 清除旧凭证状态，确保新Cookie立即参与Token获取和连接建立
+            connectionIncidents.clear(accountId);
             tokenService.clearAccountRuntimeState(accountId);
             stopWebSocket(accountId);
             tokenService.clearToken(accountId);
@@ -708,6 +732,10 @@ public class WebSocketServiceImpl implements WebSocketService {
      * 避免容器启动后所有账号在同一时刻集中请求Token。
      */
     private void scheduleTokenRefreshByExpiry(Long accountId) {
+        credentialUpdateCoordinator.withAccountLock(accountId, () -> scheduleTokenRefreshByExpiryLocked(accountId));
+    }
+
+    private void scheduleTokenRefreshByExpiryLocked(Long accountId) {
         Future<?> existingTask = tokenRefreshTasks.remove(accountId);
         if (existingTask != null) {
             existingTask.cancel(false);
@@ -738,8 +766,7 @@ public class WebSocketServiceImpl implements WebSocketService {
         }
 
         long scheduledAt = now + delayMillis;
-        Future<?> refreshTask = scheduleSocketWork(() -> {
-            tokenRefreshTasks.remove(accountId);
+        scheduleCurrentCredentialWork(tokenRefreshTasks, accountId, () -> {
             if (!isAccountActive(accountId) || tokenService.isCaptchaPending(accountId)
                     || tokenService.isSessionRenewalPending(accountId)) {
                 log.info("【账号{}】Token刷新执行前账号状态已变化，本次任务取消", accountId);
@@ -759,7 +786,6 @@ public class WebSocketServiceImpl implements WebSocketService {
             }
         }, delayMillis, TimeUnit.MILLISECONDS);
 
-        tokenRefreshTasks.put(accountId, refreshTask);
         log.info("【账号{}】Token将按真实到期时间错峰刷新: expireAt={}, refreshAt={}, leadMinutes={}",
                 accountId, expireTime, scheduledAt,
                 expireTime == null ? null : Math.max(0L, (expireTime - scheduledAt) / 60_000L));
@@ -844,23 +870,35 @@ public class WebSocketServiceImpl implements WebSocketService {
             return;
         }
         // 同一账号只保留一个任务，凭证更新或连接停止时可立即取消
-        tokenRetryTasks.compute(accountId, (id, existingTask) -> {
-            if (existingTask != null && !existingTask.isDone()) {
-                return existingTask;
-            }
-            return scheduleSocketWork(() -> {
-                tokenRetryTasks.remove(id);
-                if (!isAccountActive(id)) {
-                    log.info("【账号{}】Token重试执行前账号已停用，取消本次重试", id);
-                    return;
-                }
-
-                log.info("【账号{}】Token刷新重试间隔已到，开始重试...", id);
-                refreshTokenAndReconnect(id);
-            }, config.getTokenRetryInterval(), TimeUnit.SECONDS);
+        credentialUpdateCoordinator.withAccountLock(accountId, () -> {
+            Future<?> existingTask = tokenRetryTasks.get(accountId);
+            if (existingTask != null && !existingTask.isDone()) return;
+            scheduleCurrentCredentialWork(tokenRetryTasks, accountId,
+                    () -> refreshTokenAndReconnect(accountId), config.getTokenRetryInterval(), TimeUnit.SECONDS);
         });
     }
     
+    private void scheduleCurrentCredentialWork(Map<Long, Future<?>> tasks, Long accountId,
+                                               Runnable action, long delay, TimeUnit unit) {
+        long generation = credentialUpdateCoordinator.generation(accountId);
+        var self = new java.util.concurrent.atomic.AtomicReference<Future<?>>();
+        Future<?> future = scheduleSocketWork(() -> credentialUpdateCoordinator.withAccountLock(accountId, () -> {
+            Future<?> expected = self.get();
+            if (expected == null || !tasks.remove(accountId, expected) || expected.isCancelled()
+                    || generation != credentialUpdateCoordinator.generation(accountId)) return;
+            action.run();
+        }), delay, unit);
+        self.set(future);
+        tasks.put(accountId, future);
+    }
+
+    private void withCurrentClient(Long accountId, XianyuWebSocketClient client, long generation, Runnable action) {
+        credentialUpdateCoordinator.withAccountLock(accountId, () -> {
+            if (!shuttingDown && webSocketClients.get(accountId) == client
+                    && credentialUpdateCoordinator.generation(accountId) == generation) action.run();
+        });
+    }
+
     /**
      * 处理连接丢失
      * 参考Python的连接重连逻辑

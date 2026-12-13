@@ -1,5 +1,8 @@
 package com.yuzhanggui.service.impl;
 
+import static com.yuzhanggui.service.impl.ConnectionIncidents.Stage.*;
+import static com.yuzhanggui.service.impl.ConnectionIncidents.Reason.*;
+
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -71,7 +74,10 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
     private OperationLogService operationLogService;
 
     @Autowired
-    private CredentialUpdateCoordinator credentialUpdateCoordinator;
+    private CredentialUpdateCoordinator credentialUpdateCoordinator = new com.yuzhanggui.service.impl.CredentialUpdateCoordinator();
+
+    @Autowired
+    private ConnectionIncidents connectionIncidents = new ConnectionIncidents();
 
     @Autowired
     private EmailNotifyService emailNotifyService;
@@ -137,7 +143,8 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
     /** First recovery is prompt and coalesced; later failures use 5/15/30 minute backoff. */
     private static final long[] SESSION_RENEWAL_RETRY_MINUTES = {5, 15, 30};
 
-    private final Map<Long, java.util.concurrent.ScheduledFuture<?>> sessionRenewalTasks = new ConcurrentHashMap<>();
+    private record RenewalTicket(Object id, long generation, java.util.concurrent.ScheduledFuture<?> future) {}
+    private final Map<Long, RenewalTicket> sessionRenewalTasks = new ConcurrentHashMap<>();
     private final Map<Long, WebSocketTokenService.RenewalStatus> renewalStatuses = new ConcurrentHashMap<>();
 
     /**
@@ -164,8 +171,19 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
 
     @Override
     public String getAccessToken(Long accountId) {
-        return credentialUpdateCoordinator.withAccountLock(accountId,
-                () -> getAccessTokenWithRetry(accountId, 0));
+        return credentialUpdateCoordinator.withAccountLock(accountId, () -> {
+            var before = connectionIncidents.get(accountId);
+            try {
+                String token = getAccessTokenWithRetry(accountId, 0);
+                if (token == null || token.isBlank()) {
+                    connectionIncidents.recordIfUnchanged(accountId, before, TOKEN_REFRESH, TOKEN_UNAVAILABLE);
+                }
+                return token;
+            } catch (com.yuzhanggui.exception.CookieExpiredException exception) {
+                connectionIncidents.recordIfUnchanged(accountId, before, TOKEN_REFRESH, COOKIE_EXPIRED);
+                throw exception;
+            }
+        });
     }
 
     /**
@@ -214,6 +232,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
             String cookiesStr = getLatestCookieFromDb(accountId);
             if (cookiesStr == null || cookiesStr.isEmpty()) {
                 log.error("【账号{}】获取Cookie失败，无法获取Token", accountId);
+                connectionIncidents.record(accountId, TOKEN_REFRESH, COOKIE_MISSING);
                 return null;
             }
 
@@ -310,6 +329,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
             // 10. 发送请求（OkHttp能正确返回Set-Cookie头）
             try (Response httpResponse = httpClient.newCall(requestBuilder.build()).execute()) {
                 if (!httpResponse.isSuccessful()) {
+                    connectionIncidents.record(accountId, TOKEN_REFRESH, PLATFORM_HTTP_ERROR);
                     log.error("【账号{}】获取accessToken失败：HTTP {}", accountId, httpResponse.code());
                     return handleTokenFailure(accountId, retryCount, null, "HTTP " + httpResponse.code());
                 }
@@ -426,6 +446,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
         } catch (com.yuzhanggui.exception.CookieExpiredException e) {
             throw e;
         } catch (Exception e) {
+            connectionIncidents.record(accountId, TOKEN_REFRESH, ConnectionIncidents.failureReason(e));
             log.error("【账号{}】获取accessToken异常", accountId, e);
             return null;
         }
@@ -490,6 +511,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
             response.contains("令牌过期"));
 
         if (isSessionExpired) {
+            connectionIncidents.record(accountId, TOKEN_REFRESH, COOKIE_EXPIRED);
             scheduleSessionExpiryRenewal(accountId);
             throw new com.yuzhanggui.exception.CookieExpiredException(
                     "Session已过期，正在准备自动续期");
@@ -526,29 +548,24 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
      */
     private String refreshTokenViaHasLogin(Long accountId, int hasLoginRetryCount) {
         if (hasLoginRetryCount >= MAX_COOKIE_RETRY_COUNT) {
-            log.error("【账号{}】hasLogin刷新重试次数已达上限，Cookie已彻底过期，无法自动续期", accountId);
-            // 确认无法自动续期后，才标记为过期并触发邮件通知
-            updateCookieStatus(accountId, 2, true);
-
-            operationLogService.log(accountId,
-                com.yuzhanggui.constants.OperationConstants.Type.REFRESH,
-                com.yuzhanggui.constants.OperationConstants.Module.TOKEN,
-                "WebSocket Token获取失败：Cookie过期且自动刷新失败",
-                com.yuzhanggui.constants.OperationConstants.Status.FAIL,
-                com.yuzhanggui.constants.OperationConstants.TargetType.TOKEN,
-                String.valueOf(accountId),
-                null, null, "Cookie过期且自动刷新失败", null);
-
-            throw new com.yuzhanggui.exception.CookieExpiredException(
-                    "Cookie已过期且自动刷新失败，请手动更新Cookie后重试");
+            log.warn("【账号{}】Token和Cookie检查重试已结束，未确认Cookie过期", accountId);
+            return null;
         }
 
+        if (Thread.currentThread().isInterrupted()) return null;
         log.info("【账号{}】开始通过hasLogin刷新Cookie... (重试次数: {}/{})",
                 accountId, hasLoginRetryCount, MAX_COOKIE_RETRY_COUNT);
 
         try {
             // 调用hasLogin刷新Cookie（参考Python的hasLogin方法）
+            var before = connectionIncidents.get(accountId);
             boolean refreshSuccess = cookieRefreshService.refreshCookie(accountId);
+            var failure = connectionIncidents.get(accountId);
+            if (!refreshSuccess && failure != null && failure != before
+                    && failure.reason() == VERIFICATION_REQUIRED) {
+                updateRenewalStatus(accountId, "VERIFICATION_REQUIRED", "平台要求安全验证，自动重试已停止", null);
+                throw new CaptchaRequiredException((String) null);
+            }
 
             if (refreshSuccess) {
                 log.info("【账号{}】hasLogin成功，登录态有效，准备重新获取Token（重置重试计数）", accountId);
@@ -740,9 +757,13 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
     @Override
     public void clearAccountRuntimeState(Long accountId) {
         if (accountId == null) return;
-        java.util.concurrent.ScheduledFuture<?> renewalTask = sessionRenewalTasks.remove(accountId);
+        credentialUpdateCoordinator.withAccountLock(accountId, () -> clearAccountRuntimeStateLocked(accountId));
+    }
+
+    private void clearAccountRuntimeStateLocked(Long accountId) {
+        RenewalTicket renewalTask = sessionRenewalTasks.remove(accountId);
         if (renewalTask != null) {
-            renewalTask.cancel(false);
+            renewalTask.future().cancel(false);
         }
         pendingCaptchaAccounts.remove(accountId);
         captchaTimestamps.remove(accountId);
@@ -784,8 +805,9 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
 
     @Override
     public boolean isSessionRenewalPending(Long accountId) {
-        java.util.concurrent.ScheduledFuture<?> task = accountId == null ? null : sessionRenewalTasks.get(accountId);
-        return task != null && !task.isDone() && !task.isCancelled();
+        RenewalTicket task = accountId == null ? null : sessionRenewalTasks.get(accountId);
+        return task != null && task.generation() == credentialUpdateCoordinator.generation(accountId)
+                && !task.future().isDone() && !task.future().isCancelled();
     }
 
     private void scheduleSessionExpiryRenewal(Long accountId) {
@@ -793,8 +815,10 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
     }
 
     private void scheduleSessionExpiryRenewal(Long accountId, int attempt) {
-        sessionRenewalTasks.compute(accountId, (id, existingTask) -> {
-            if (existingTask != null && !existingTask.isDone() && !existingTask.isCancelled()) {
+        credentialUpdateCoordinator.withAccountLock(accountId, () -> sessionRenewalTasks.compute(accountId, (id, existingTask) -> {
+            long generation = credentialUpdateCoordinator.generation(id);
+            if (existingTask != null && existingTask.generation() == generation
+                    && !existingTask.future().isDone() && !existingTask.future().isCancelled()) {
                 log.info("【账号{}】Session续期任务已存在，跳过重复请求", id);
                 return existingTask;
             }
@@ -818,11 +842,22 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                     com.yuzhanggui.constants.OperationConstants.TargetType.TOKEN,
                     String.valueOf(id), null, null, message, null);
 
-            return webSocketScheduler.schedule(() -> runSessionRenewal(id, attempt), delaySeconds, TimeUnit.SECONDS);
-        });
+            if (existingTask != null) existingTask.future().cancel(false);
+            Object identity = new Object();
+            var future = webSocketScheduler.schedule(() -> credentialUpdateCoordinator.withAccountLock(id, () -> {
+                var ticket = sessionRenewalTasks.get(id);
+                if (ticket == null || ticket.id() != identity) return;
+                if (credentialUpdateCoordinator.generation(id) != generation) {
+                    sessionRenewalTasks.remove(id, ticket);
+                    return;
+                }
+                runSessionRenewal(id, attempt, ticket);
+            }), delaySeconds, TimeUnit.SECONDS);
+            return new RenewalTicket(identity, generation, future);
+        }));
     }
 
-    private void runSessionRenewal(Long accountId, int attempt) {
+    private void runSessionRenewal(Long accountId, int attempt, RenewalTicket ticket) {
         boolean shouldRetry = false;
         try {
             XianyuAccount account = xianyuAccountMapper.selectById(accountId);
@@ -832,9 +867,16 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
             }
 
             updateRenewalStatus(accountId, "REFRESHING_COOKIE", "正在刷新Cookie登录态", null);
+            var beforeCookie = connectionIncidents.get(accountId);
             boolean cookieRefreshed = cookieRefreshService.refreshCookie(accountId);
             if (!cookieRefreshed) {
-                shouldRetry = true;
+                var incident = connectionIncidents.get(accountId);
+                if (incident != null && incident != beforeCookie && incident.reason() == VERIFICATION_REQUIRED) {
+                    updateRenewalStatus(accountId, "VERIFICATION_REQUIRED", "平台要求安全验证，自动重试已停止", null);
+                    return;
+                }
+                shouldRetry = !Thread.currentThread().isInterrupted();
+                connectionIncidents.recordIfUnchanged(accountId, beforeCookie, COOKIE_RENEWAL, UNKNOWN);
                 updateRenewalStatus(accountId, "REFRESH_FAILED", "Cookie自动续期失败", null);
                 return;
             }
@@ -842,6 +884,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
             updateRenewalStatus(accountId, "REFRESHING_TOKEN", "Cookie已刷新，正在获取WebSocket Token", null);
             clearToken(accountId);
             updateRenewalStatus(accountId, "RECONNECTING", "Token刷新完成后正在重新连接", null);
+            var beforeConnect = connectionIncidents.get(accountId);
             boolean connected = webSocketService.startWebSocket(accountId);
             if (connected) {
                 updateRenewalStatus(accountId, "SUCCESS", "WebSocket Token已续期并重新连接", null);
@@ -856,17 +899,18 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                 updateRenewalStatus(accountId, "VERIFICATION_REQUIRED", "平台要求安全验证，自动重试已停止", null);
             } else {
                 shouldRetry = true;
+                connectionIncidents.recordIfUnchanged(accountId, beforeConnect, RECONNECT, RECONNECT_FAILED);
                 updateRenewalStatus(accountId, "RECONNECT_FAILED", "Token续期后重新连接失败", null);
             }
         } catch (CaptchaRequiredException exception) {
             updateRenewalStatus(accountId, "VERIFICATION_REQUIRED", "平台要求安全验证，自动重试已停止", null);
         } catch (Exception exception) {
             shouldRetry = true;
-            updateRenewalStatus(accountId, "REFRESH_FAILED", "自动续期异常：" + exception.getMessage(), null);
+            updateRenewalStatus(accountId, "REFRESH_FAILED", "自动续期异常", null);
             log.error("【账号{}】Session过期后的自动续期异常", accountId, exception);
         } finally {
-            sessionRenewalTasks.remove(accountId);
-            if (shouldRetry && !isCaptchaPending(accountId)) {
+            boolean current = sessionRenewalTasks.remove(accountId, ticket);
+            if (current && shouldRetry && !isCaptchaPending(accountId)) {
                 int nextAttempt = attempt + 1;
                 if (nextAttempt <= SESSION_RENEWAL_RETRY_MINUTES.length) {
                     scheduleSessionExpiryRenewal(accountId, nextAttempt);
@@ -902,7 +946,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                 clearToken(accountId);
 
                 // 2. 获取新token
-                String newToken = getAccessTokenWithRetry(accountId, 0);
+                String newToken = getAccessToken(accountId);
 
                 if (newToken != null && !newToken.isEmpty()) {
                     log.info("【账号{}】✅ WebSocket token刷新成功", accountId);
@@ -918,6 +962,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                 updateRenewalStatus(accountId, "VERIFICATION_REQUIRED", "平台要求安全验证，自动重试已停止", null);
                 throw e;
             } catch (com.yuzhanggui.exception.CookieExpiredException e) {
+                updateRenewalStatus(accountId, "REFRESH_FAILED", "Cookie已过期", null);
                 throw e;
             } catch (Exception e) {
                 log.error("【账号{}】刷新WebSocket token异常", accountId, e);
@@ -934,6 +979,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
             pendingCaptchaAccounts.put(accountId, storedUrl);
         }
         captchaTimestamps.put(accountId, System.currentTimeMillis());
+        if (previous == null) connectionIncidents.record(accountId, TOKEN_REFRESH, VERIFICATION_REQUIRED);
         updateRenewalStatus(accountId, "VERIFICATION_REQUIRED",
                 "平台要求安全验证；已停止自动刷新与重连", null);
         boolean accountEnteredCaptchaState = updateAccountStatusToCaptchaRequired(accountId);

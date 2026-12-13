@@ -4,7 +4,7 @@ import { showConfirm } from '@/utils/confirm'
 import { toast } from '@/utils/toast'
 import { getConnectionStatus, startConnection, stopConnection, refreshToken } from '@/api/websocket'
 import type { WebSocketStatus } from '@/api/websocket'
-import { connectionDiagnostic, createConnectionContext, renewalCode, renewalLabels, requiresVerification } from '../connection-diagnostics'
+import { connectionDiagnostic, createConnectionContext, failureReasons, failureStages, lastConnectionFailure, renewalCode, renewalLabels, requiresVerification, sameAccount } from '../connection-diagnostics'
 import { updateAccount } from '@/api/account'
 import { showSuccess, showError, showInfo } from '@/utils'
 import CredentialModal from './CredentialModal.vue'
@@ -92,7 +92,7 @@ const loadConnectionStatus = async (silent = false) => {
     if (!current()) return
     if (response.code === 0 || response.code === 200) {
       const status = response.data
-      if (!status || status.xianyuAccountId !== accountId) throw new Error('连接状态账号不匹配')
+      if (!status || !sameAccount(status.xianyuAccountId, accountId)) throw new Error('连接状态账号不匹配')
       connectionStatus.value = status
       checkedAt.value = Date.now()
       statusFailed.value = false
@@ -337,9 +337,10 @@ const renewalLabel = computed(() => {
   const code = renewalCode(connectionStatus.value?.tokenRenewalState)
   return code === 'UNKNOWN' ? '未知' : renewalLabels[code]
 })
+const lastFailure = computed(() => lastConnectionFailure(connectionStatus.value))
 const downloadDiagnostic = () => {
   const status = connectionStatus.value
-  if (!status || status.xianyuAccountId !== props.accountId) return
+  if (!status || !sameAccount(status.xianyuAccountId, props.accountId)) return
   const diagnostic = connectionDiagnostic(status, checkedAt.value, statusFailed.value)
   const url = URL.createObjectURL(new Blob([JSON.stringify(diagnostic, null, 2) + '\n'], { type: 'application/json' }))
   const link = document.createElement('a')
@@ -473,6 +474,10 @@ onBeforeUnmount(() => {
         </div>
 
       </div>
+      <p v-if="lastFailure" role="status">
+        最近一次失败：{{ failureStages[lastFailure.stage] }} · {{ failureReasons[lastFailure.reason] }}
+        （{{ new Date(lastFailure.at).toLocaleString() }}）
+      </p>
       <p v-if="statusFailed" role="status">
         {{ checkedAt ? '状态刷新失败，下方导出的是上次成功读取的状态。' : '暂未取得该账号的连接状态。' }}
       </p>

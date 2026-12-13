@@ -7,7 +7,7 @@ const source = readFileSync(new URL('../src/views/connection/connection-diagnost
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 })
-const { connectionDiagnostic, createConnectionContext } = await import(
+const { connectionDiagnostic, createConnectionContext, sameAccount } = await import(
   'data:text/javascript;base64,' + Buffer.from(outputText).toString('base64')
 )
 
@@ -56,8 +56,8 @@ test('the diagnostic exports only typed fields, not messages, credentials, URLs 
     unb: 'private account identifier',
   }, 2000, true)
   assert.deepEqual(result, {
-    schemaVersion: 1,
-    accountId: 7,
+    schemaVersion: 2,
+    accountId: '7',
     checkedAt: '1970-01-01T00:00:02.000Z',
     stale: true,
     messageConnection: 'DISCONNECTED',
@@ -66,8 +66,30 @@ test('the diagnostic exports only typed fields, not messages, credentials, URLs 
     renewalUpdatedAt: '1970-01-01T00:00:01.000Z',
     renewalNextRetryAt: null,
     verificationRequired: true,
+    lastFailure: null,
   })
   const unknown = connectionDiagnostic({ tokenRenewalState: '__proto__', cookieStatus: 'secret' }, 2000, false)
   assert.equal(unknown.renewalState, 'UNKNOWN')
   assert.equal(unknown.cookieStatus, null)
+})
+
+test('accepts serialized timestamps and only allowlisted failure classifications', () => {
+  assert.equal(sameAccount(7, '7'), true)
+  assert.equal(sameAccount(7, '8'), false)
+  assert.equal(sameAccount(null, null), false)
+  const result = connectionDiagnostic({
+    xianyuAccountId: '7',
+    tokenRenewalNextRetryAt: '4000',
+    lastFailureStage: 'COOKIE_CHECK',
+    lastFailureReason: 'NETWORK_TIMEOUT',
+    lastFailureAt: '3000',
+  }, 2000, false)
+  assert.equal(result.renewalNextRetryAt, '1970-01-01T00:00:04.000Z')
+  assert.deepEqual(result.lastFailure, {
+    stage: 'COOKIE_CHECK', reason: 'NETWORK_TIMEOUT', at: '1970-01-01T00:00:03.000Z',
+  })
+  assert.equal(connectionDiagnostic({
+    xianyuAccountId: 'secret', lastFailureStage: 'COOKIE_CHECK', lastFailureReason: 'private response',
+    lastFailureAt: '3000',
+  }, 2000, false).lastFailure, null)
 })

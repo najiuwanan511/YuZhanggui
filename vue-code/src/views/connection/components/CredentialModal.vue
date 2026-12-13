@@ -6,7 +6,7 @@ import IconQrCode from '@/components/icons/IconQrCode.vue'
 import IconClose from '@/components/icons/IconClose.vue'
 
 interface ConnectionStatus {
-  xianyuAccountId?: number
+  xianyuAccountId?: number | string
   connected?: boolean
   status?: string
   cookieStatus?: number

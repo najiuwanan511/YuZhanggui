@@ -20,7 +20,7 @@ import java.util.Map;
 @Component
 public class XianyuApiCallUtils {
     @org.springframework.beans.factory.annotation.Autowired
-    private com.yuzhanggui.service.impl.CredentialUpdateCoordinator credentialUpdateCoordinator;
+    private com.yuzhanggui.service.impl.CredentialUpdateCoordinator credentialUpdateCoordinator = new com.yuzhanggui.service.impl.CredentialUpdateCoordinator();
 
     
     @Autowired
@@ -95,6 +95,14 @@ public class XianyuApiCallUtils {
                                            Map<String, String> extraHeaders,
                                            Map<String, String> extraQueryParams,
                                            int retryCount) {
+        return callApiWithRetry(accountId, apiName, dataMap, cookiesStr, endpointVersion, extraHeaders,
+                extraQueryParams, retryCount, credentialUpdateCoordinator.generation(accountId));
+    }
+
+    private ApiCallResult callApiWithRetry(Long accountId, String apiName, Map<String, Object> dataMap,
+                                           String cookiesStr, String endpointVersion, Map<String, String> extraHeaders,
+                                           Map<String, String> extraQueryParams, int retryCount, long generation) {
+        if (credentialUpdateCoordinator.generation(accountId) != generation) return staleCredential();
         if (isVerificationPaused(accountId)) {
             log.info("【账号{}】正在等待安全验证，已阻止平台API请求: {}", accountId, apiName);
             return new ApiCallResult(false, null, "账号正在等待安全验证，自动请求已暂停", false);
@@ -116,7 +124,7 @@ public class XianyuApiCallUtils {
             if (!setCookieHeaders.isEmpty()) {
                 log.info("【账号{}】检测到响应中的Set-Cookie，数量: {}", accountId, setCookieHeaders.size());
                 // 更新Cookie到数据库
-                cookieFromResponse = updateCookiesFromResponse(accountId, cookiesStr, setCookieHeaders);
+                cookieFromResponse = updateCookiesFromResponse(accountId, cookiesStr, setCookieHeaders, generation);
             }
 
             // 3. 解析响应
@@ -139,8 +147,13 @@ public class XianyuApiCallUtils {
                 return new ApiCallResult(true, response, null, false);
             }
 
+            String responseCredential = cookieFromResponse;
             // 5. 检查是否需要刷新Cookie（令牌过期）
             if (isTokenExpired(retCode)) {
+                if (!credentialUpdateCoordinator.withAccountLock(accountId,
+                        () -> isCurrentCredential(accountId, responseCredential, generation))) {
+                    return staleCredential();
+                }
                 log.warn("【账号{}】检测到令牌过期，尝试自动刷新... (重试次数: {}/{})",
                         accountId, retryCount, MAX_RETRY_COUNT);
 
@@ -154,11 +167,14 @@ public class XianyuApiCallUtils {
                 if (cookieFromResponse != null && !cookieFromResponse.equals(cookiesStr)) {
                     log.info("【账号{}】使用响应 Set-Cookie 重试 API 调用", accountId);
                     return callApiWithRetry(accountId, apiName, dataMap, cookieFromResponse, endpointVersion,
-                            extraHeaders, extraQueryParams, retryCount + 1);
+                            extraHeaders, extraQueryParams, retryCount + 1, generation);
                 }
 
                 // 尝试刷新Cookie
-                boolean refreshSuccess = cookieRefreshService.refreshCookie(accountId);
+                boolean refreshSuccess = credentialUpdateCoordinator.withAccountLock(accountId, () ->
+                        isCurrentCredential(accountId, responseCredential, generation)
+                                && cookieRefreshService.refreshCookie(accountId));
+                if (credentialUpdateCoordinator.generation(accountId) != generation) return staleCredential();
 
                 if (refreshSuccess) {
                     log.info("【账号{}】Cookie刷新成功，准备重试API调用...", accountId);
@@ -171,7 +187,7 @@ public class XianyuApiCallUtils {
                     if (newCookieStr != null && !newCookieStr.isEmpty()) {
                         // 递归调用，重试API
                         return callApiWithRetry(accountId, apiName, dataMap, newCookieStr, endpointVersion,
-                                extraHeaders, extraQueryParams, retryCount + 1);
+                                extraHeaders, extraQueryParams, retryCount + 1, generation);
                     } else {
                         log.error("【账号{}】获取新Cookie失败", accountId);
                     }
@@ -184,10 +200,11 @@ public class XianyuApiCallUtils {
 
             // 6. 检查是否触发风控
             if (isRiskControl(retCode)) {
-                log.error("【账号{}】触发风控: {}", accountId, retCode);
-                webSocketTokenService.pauseForVerification(accountId, null,
-                        "平台API返回风控验证：" + apiName);
-                return new ApiCallResult(false, response, "触发风控，需要人工处理", false);
+                return credentialUpdateCoordinator.withAccountLock(accountId, () -> {
+                    if (!isCurrentCredential(accountId, responseCredential, generation)) return staleCredential();
+                    webSocketTokenService.pauseForVerification(accountId, null, "平台API返回风控验证：" + apiName);
+                    return new ApiCallResult(false, null, "触发风控，需要人工处理", false);
+                });
             }
 
             // 7. 其他错误
@@ -200,6 +217,25 @@ public class XianyuApiCallUtils {
         }
     }
 
+    private ApiCallResult staleCredential() {
+        return new ApiCallResult(false, null, "请求使用的账号凭证已更新，请重新操作", false);
+    }
+
+    private boolean isCurrentCredential(Long accountId, String snapshot, long generation) {
+        return credentialUpdateCoordinator.generation(accountId) == generation
+                && matchingCredential(snapshot, accountService.getCookieByAccountId(accountId));
+    }
+
+    private static boolean matchingCredential(String snapshot, String latest) {
+        if (snapshot == null || latest == null || latest.isBlank()) return false;
+        Map<String, String> sent = XianyuSignUtils.parseCookies(snapshot);
+        Map<String, String> stored = XianyuSignUtils.parseCookies(latest);
+        for (String key : List.of("_m_h5_tk", "_m_h5_tk_enc", "cookie2", "unb")) {
+            if (!java.util.Objects.equals(sent.get(key), stored.get(key))) return false;
+        }
+        return true;
+    }
+
     /**
      * 从响应的Set-Cookie中更新Cookie
      * 参考Python: requests.Session自动处理Set-Cookie + clear_duplicate_cookies
@@ -208,19 +244,15 @@ public class XianyuApiCallUtils {
      * @param currentCookieStr 当前Cookie字符串
      * @param setCookieHeaders 响应中的Set-Cookie列表
      */
-    private String updateCookiesFromResponse(Long accountId, String currentCookieStr, List<String> setCookieHeaders) {
+    private String updateCookiesFromResponse(Long accountId, String currentCookieStr,
+                                             List<String> setCookieHeaders, long generation) {
         return credentialUpdateCoordinator.withAccountLock(accountId, () -> {
             try {
                 String latest = accountService.getCookieByAccountId(accountId);
-                if (latest == null || latest.isBlank()) return currentCookieStr;
-                Map<String, String> sent = XianyuSignUtils.parseCookies(currentCookieStr);
-                Map<String, String> stored = XianyuSignUtils.parseCookies(latest);
-                // A response to old credentials must not overwrite a concurrent login/token refresh.
-                for (String key : List.of("_m_h5_tk", "_m_h5_tk_enc", "cookie2", "unb")) {
-                    if (!java.util.Objects.equals(sent.get(key), stored.get(key))) return latest;
-                }
+                if (credentialUpdateCoordinator.generation(accountId) != generation
+                        || !matchingCredential(currentCookieStr, latest)) return null;
                 String merged = cookieRefreshService.clearDuplicateCookies(mergeCookies(latest, setCookieHeaders));
-                if (!merged.equals(latest) && !accountService.updateCookie(accountId, merged)) return latest;
+                if (!merged.equals(latest) && !accountService.updateCookie(accountId, merged)) return currentCookieStr;
                 return merged;
             } catch (Exception e) {
                 log.warn("【账号{}】响应Cookie未能保存，保留原凭证", accountId);

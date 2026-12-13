@@ -51,6 +51,12 @@ public class QRLoginServiceImpl implements QRLoginService {
     private WebSocketService webSocketService;
 
     @Autowired
+    private com.yuzhanggui.mapper.XianyuAccountMapper accountMapper;
+
+    @Autowired
+    private CredentialUpdateCoordinator credentialUpdateCoordinator;
+
+    @Autowired
     @Qualifier("taskExecutor")
     private Executor taskExecutor;
     
@@ -278,11 +284,21 @@ public class QRLoginServiceImpl implements QRLoginService {
 
     
     @Override
-    public QRLoginResponse generateQRCode() {
+    public QRLoginResponse generateQRCode(Long targetAccountId) {
         try {
             // 创建新会话
             String sessionId = UUID.randomUUID().toString();
             QRLoginSession session = new QRLoginSession(sessionId);
+            session.setCredentialGeneration(credentialUpdateCoordinator.currentRevision());
+            if (targetAccountId != null) {
+                if (targetAccountId <= 0 || accountMapper.selectById(targetAccountId) == null) {
+                    QRLoginResponse rejected = new QRLoginResponse();
+                    rejected.setSuccess(false);
+                    rejected.setMessage("目标账号不存在，请刷新账号列表");
+                    return rejected;
+                }
+                session.setTargetAccountId(targetAccountId);
+            }
             
             // 1. 获取m_h5_tk
             getMh5tk(session);
@@ -741,15 +757,87 @@ public class QRLoginServiceImpl implements QRLoginService {
     record FaceCheckResult(String code, String completionUrl) {}
 
     private void completeLogin(QRLoginSession session) {
-        log.info("扫码确认成功，开始保存账号信息: sessionId={}", session.getSessionId());
-        if (!hasAuthenticatedAccount(session)) {
-            session.setStatus("error");
-            log.error("扫码确认后未获得账号标识 Cookie: sessionId={}, cookieFields={}",
-                    session.getSessionId(), session.getCookies().keySet());
-            return;
+        synchronized (session) {
+            if (isTerminalSessionStatus(session.getStatus()) || session.isExpired()) return;
+            if (!hasAuthenticatedAccount(session)) {
+                failCompletion(session, "扫码已确认，但缺少账号身份，请重新扫码");
+                return;
+            }
+            session.setStatus("saving");
+            Long accountId;
+            try {
+                accountId = saveScannedCredential(session);
+                if (accountId == null || accountId <= 0) {
+                    if (session.getCompletionError() == null) failCompletion(session, "凭证保存失败，请重新扫码");
+                    return;
+                }
+            } catch (Exception e) {
+                log.error("扫码凭证写入失败: accountId={}, errorType={}", session.getTargetAccountId(), e.getClass().getSimpleName());
+                failCompletion(session, "凭证保存失败，请重新扫码");
+                return;
+            }
+            session.setStatus("success");
         }
-        session.setStatus("success");
-        saveCookieToDatabase(session);
+    }
+
+    private void restartSavedAccount(Long accountId) {
+        if (accountId == null || accountId <= 0 || webSocketService == null) return;
+        try {
+            webSocketService.restartAfterCredentialUpdate(accountId);
+        } catch (RuntimeException e) {
+            log.warn("扫码凭证已保存，但恢复消息连接失败: accountId={}, errorType={}", accountId, e.getClass().getSimpleName());
+        }
+    }
+
+    private void failCompletion(QRLoginSession session, String message) {
+        session.setCompletionError(message);
+        session.setStatus("error");
+    }
+
+    private Long saveScannedCredential(QRLoginSession session) {
+        String unb = session.getUnb().trim();
+        String cookieUnb = session.getCookies().get("unb");
+        if (cookieUnb == null || !unb.equals(cookieUnb.trim())) {
+            failCompletion(session, "扫码凭证的账号身份不一致，未保存");
+            return null;
+        }
+        String cookie = CookieUtils.formatCookies(session.getCookies());
+        Long target = session.getTargetAccountId();
+        if (target == null) {
+            var existing = accountMapper.selectOne(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<com.yuzhanggui.entity.XianyuAccount>()
+                    .eq(com.yuzhanggui.entity.XianyuAccount::getUnb, unb));
+            if (existing == null) {
+                String note = "账号_" + unb.substring(0, Math.min(8, unb.length()));
+                Long created = accountService.saveAccountAndCookie(note, unb, cookie, session.getCookies().get("_m_h5_tk"));
+                if (created != null && created > 0) {
+                    credentialUpdateCoordinator.withAccountLock(created, () -> {
+                        session.setStatus("success");
+                        if (credentialUpdateCoordinator.generation(created) <= session.getCredentialGeneration()) {
+                            restartSavedAccount(created);
+                        }
+                    });
+                }
+                return created;
+            }
+            target = existing.getId();
+        }
+
+        Long accountId = target;
+        return credentialUpdateCoordinator.withAccountLock(accountId, () -> {
+            var current = accountMapper.selectById(accountId);
+            if (current == null || !unb.equals(current.getUnb())) {
+                failCompletion(session, "扫码账号与待更新账号不一致，未保存；请使用对应账号重新扫码");
+                return null;
+            }
+            if (credentialUpdateCoordinator.generation(accountId) > session.getCredentialGeneration()) {
+                failCompletion(session, "该账号凭证已被更新，本次扫码结果未保存；如需更新请重新扫码");
+                return null;
+            }
+            if (!accountService.updateAccountCookie(accountId, unb, cookie)) return null;
+            session.setStatus("success");
+            restartSavedAccount(accountId);
+            return accountId;
+        });
     }
 
     private boolean hasAuthenticatedAccount(QRLoginSession session) {
@@ -835,7 +923,7 @@ public class QRLoginServiceImpl implements QRLoginService {
             return response;
         }
         
-        if (session.isExpired() && !"success".equals(session.getStatus())) {
+        if (session.isExpired() && !isTerminalSessionStatus(session.getStatus()) && !"saving".equals(session.getStatus())) {
             session.setStatus("expired");
         }
         
@@ -852,10 +940,13 @@ public class QRLoginServiceImpl implements QRLoginService {
             case "scanned":
                 response.setMessage("已扫码，等待确认...");
                 break;
+            case "saving":
+                response.setMessage("正在保存扫码凭证...");
+                break;
             case "success":
-                response.setMessage("登录成功！账号已添加");
+                response.setMessage(session.getTargetAccountId() == null ? "登录成功！账号凭证已保存" : "当前账号凭证已更新");
                 // 如果登录成功，返回Cookie信息
-                if (!session.getCookies().isEmpty() && session.getUnb() != null) {
+                if (session.getTargetAccountId() == null && !session.getCookies().isEmpty() && session.getUnb() != null) {
                     response.setCookies(CookieUtils.formatCookies(session.getCookies()));
                     response.setUnb(session.getUnb());
                 }
@@ -875,7 +966,7 @@ public class QRLoginServiceImpl implements QRLoginService {
                 }
                 break;
             case "error":
-                response.setMessage("扫码已确认，但登录信息获取失败，请重新扫码");
+                response.setMessage(session.getCompletionError() == null ? "扫码已确认，但登录信息获取失败，请重新扫码" : session.getCompletionError());
                 break;
             default:
                 response.setMessage("未知状态");
@@ -893,6 +984,7 @@ public class QRLoginServiceImpl implements QRLoginService {
     private String convertToFrontendStatus(String backendStatus) {
         switch (backendStatus) {
             case "waiting":
+            case "saving":
                 return "pending";
             case "success":
                 return "confirmed";
@@ -910,7 +1002,7 @@ public class QRLoginServiceImpl implements QRLoginService {
     @Override
     public Map<String, String> getSessionCookies(String sessionId) {
         QRLoginSession session = sessions.get(sessionId);
-        if (session != null && "success".equals(session.getStatus())) {
+        if (session != null && session.getTargetAccountId() == null && "success".equals(session.getStatus())) {
             Map<String, String> result = new HashMap<>();
             result.put("cookies", CookieUtils.formatCookies(session.getCookies()));
             result.put("unb", session.getUnb());
@@ -923,7 +1015,7 @@ public class QRLoginServiceImpl implements QRLoginService {
     public void cleanupExpiredSessions() {
         List<String> expiredSessions = new ArrayList<>();
         sessions.forEach((sessionId, session) -> {
-            if (session.isExpired()) {
+            if (session.isExpired() && !"saving".equals(session.getStatus())) {
                 expiredSessions.add(sessionId);
             }
         });
@@ -932,71 +1024,6 @@ public class QRLoginServiceImpl implements QRLoginService {
             sessions.remove(sessionId);
             log.info("清理过期会话: {}", sessionId);
         });
-    }
-    
-    /**
-     * 保存Cookie到数据库
-     */
-    private void saveCookieToDatabase(QRLoginSession session) {
-        try {
-            String unb = session.getUnb();
-            if (unb == null || unb.isEmpty()) {
-                log.error("❌ UNB为空，无法保存Cookie: sessionId={}", session.getSessionId());
-                session.setStatus("error");
-                return;
-            }
-            
-            // 检查关键Cookie字段
-            Map<String, String> cookies = session.getCookies();
-            log.info("📝 准备保存Cookie到数据库，当前Cookie包含字段: {}", cookies.keySet());
-            
-            // 提取 _m_h5_tk
-            String mH5Tk = cookies.get("_m_h5_tk");
-            if (mH5Tk == null || mH5Tk.isEmpty()) {
-                log.warn("⚠️ Cookie中缺少_m_h5_tk字段！这可能导致后续API调用失败");
-            } else {
-                log.info("✅ Cookie中已包含_m_h5_tk（值已隐藏）");
-            }
-            
-            // 格式化Cookie字符串
-            String cookieText = CookieUtils.formatCookies(cookies);
-            log.info("📦 格式化后的Cookie长度: {}", cookieText.length());
-            
-            // 使用UNB作为账号备注（可以后续优化为用户自定义）
-            String accountNote = "账号_" + unb.substring(0, Math.min(8, unb.length()));
-            
-            // 保存到数据库（包含 m_h5_tk）
-            Long accountId = accountService.saveAccountAndCookie(accountNote, unb, cookieText, mH5Tk);
-            
-            if (accountId != null && accountId > 0) {
-                log.info("✅ 扫码登录成功！Cookie已保存到数据库");
-                log.info("   - 会话ID: {}", session.getSessionId());
-                log.info("   - 账号ID: {}", accountId);
-                log.info("   - UNB: {}", unb);
-                log.info("   - Cookie字段数: {}", cookies.size());
-                log.info("   - m_h5_tk: {}", mH5Tk != null ? "已保存" : "未提供");
-                log.info("   - 账号备注: {}", accountNote);
-
-                // QR 登录也是一次凭证更新。若账号之前因风控处于 -2/待验证状态，
-                // 仅保存 Cookie 不会清理 Token 服务的内存验证状态，后续手动连接会被旧状态拦截。
-                // 复用统一恢复流程，清理旧状态并自动重建该账号的 WebSocket。
-                if (webSocketService != null) {
-                    boolean reconnected = webSocketService.restartAfterCredentialUpdate(accountId);
-                    if (reconnected) {
-                        log.info("【账号{}】扫码凭证已生效，WebSocket已自动恢复", accountId);
-                    } else {
-                        log.warn("【账号{}】扫码凭证已保存，但WebSocket暂未恢复，请稍后刷新连接状态", accountId);
-                    }
-                }
-            } else {
-                log.error("❌ 保存Cookie失败：accountId为空");
-                session.setStatus("error");
-            }
-            
-        } catch (Exception e) {
-            log.error("❌ 保存Cookie到数据库失败: sessionId={}", session.getSessionId(), e);
-            session.setStatus("error");
-        }
     }
     
     /**

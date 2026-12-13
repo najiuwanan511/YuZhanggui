@@ -2,10 +2,11 @@ import { request } from '@/utils/request'
 import type { ApiResponse, QRLoginSession } from '@/types'
 
 // 生成二维码
-export function generateQRCode() {
+export function generateQRCode(accountId?: number) {
   return request<QRLoginSession>({
     url: '/qrlogin/generate',
-    method: 'POST'
+    method: 'POST',
+    data: accountId === undefined ? undefined : { accountId }
   })
 }
 

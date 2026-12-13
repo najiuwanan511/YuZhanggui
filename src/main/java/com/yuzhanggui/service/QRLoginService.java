@@ -13,7 +13,7 @@ public interface QRLoginService {
     /**
      * 生成二维码
      */
-    QRLoginResponse generateQRCode();
+    QRLoginResponse generateQRCode(Long targetAccountId);
     
     /**
      * 获取会话状态

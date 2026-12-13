@@ -51,5 +51,19 @@ class WebSocketStatusTest {
         assertNull(heldStatus.getCaptchaUrl());
         assertFalse(healthyStatus.getCaptchaRequired());
         assertTrue(healthyStatus.getConnected());
+        assertNull(healthyStatus.getLastFailureReason());
+
+        var incidents = new com.yuzhanggui.service.impl.ConnectionIncidents();
+        ReflectionTestUtils.setField(controller, "connectionIncidents", incidents);
+        incidents.record(7L, com.yuzhanggui.service.impl.ConnectionIncidents.Stage.COOKIE_CHECK,
+                com.yuzhanggui.service.impl.ConnectionIncidents.Reason.NETWORK_TIMEOUT);
+        request.setXianyuAccountId(7L);
+        var failed = controller.getWebSocketStatus(request).getData();
+        assertFalse(failed.getCaptchaRequired());
+        org.junit.jupiter.api.Assertions.assertEquals("COOKIE_CHECK", failed.getLastFailureStage());
+        org.junit.jupiter.api.Assertions.assertEquals("NETWORK_TIMEOUT", failed.getLastFailureReason());
+        assertTrue(failed.getLastFailureAt() > 0);
+        request.setXianyuAccountId(8L);
+        assertNull(controller.getWebSocketStatus(request).getData().getLastFailureReason());
     }
 }

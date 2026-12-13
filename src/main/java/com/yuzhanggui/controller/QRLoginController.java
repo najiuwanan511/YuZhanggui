@@ -23,9 +23,11 @@ public class QRLoginController {
      * 生成二维码
      */
     @PostMapping("/generate")
-    public ResultObject<QRLoginResponse> generateQRCode() {
-        return ResultObject.success(qrLoginService.generateQRCode());
+    public ResultObject<QRLoginResponse> generateQRCode(@RequestBody(required = false) GenerateRequest request) {
+        return ResultObject.success(qrLoginService.generateQRCode(request == null ? null : request.accountId()));
     }
+
+    public record GenerateRequest(Long accountId) {}
     
     /**
      * 获取会话状态

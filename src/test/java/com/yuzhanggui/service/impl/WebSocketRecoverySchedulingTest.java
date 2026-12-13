@@ -67,6 +67,38 @@ class WebSocketRecoverySchedulingTest {
     }
 
     @Test
+    void periodicTokenWorkQueuedBeforeCredentialUpdateDoesNotReconnectTheAccount() throws Exception {
+        ReflectionTestUtils.invokeMethod(service, "scheduleTokenRefreshByExpiry", 7L);
+        timers.remove().run();
+        var coordinator = (CredentialUpdateCoordinator) ReflectionTestUtils.getField(service, "credentialUpdateCoordinator");
+        assertNotNull(coordinator);
+        coordinator.withAccountLock(7L, () -> coordinator.invalidate(7L));
+        runWorker();
+        verify(tokens, never()).clearToken(7L);
+        verify(service, never()).startWebSocket(7L);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void callbackFromPreviousWebSocketOrCredentialGenerationCannotMutateTheCurrentSession() {
+        var client = mock(com.yuzhanggui.websocket.XianyuWebSocketClient.class);
+        var replacement = mock(com.yuzhanggui.websocket.XianyuWebSocketClient.class);
+        var clients = (Map<Long, com.yuzhanggui.websocket.XianyuWebSocketClient>)
+                ReflectionTestUtils.getField(service, "webSocketClients");
+        assertNotNull(clients);
+        clients.put(7L, replacement);
+        Runnable mutation = mock(Runnable.class);
+        ReflectionTestUtils.invokeMethod(service, "withCurrentClient", 7L, client, 0L, mutation);
+        var coordinator = (CredentialUpdateCoordinator) ReflectionTestUtils.getField(service, "credentialUpdateCoordinator");
+        assertNotNull(coordinator);
+        coordinator.withAccountLock(7L, () -> coordinator.invalidate(7L));
+        ReflectionTestUtils.invokeMethod(service, "withCurrentClient", 7L, replacement, 0L, mutation);
+        verifyNoInteractions(mutation);
+        ReflectionTestUtils.invokeMethod(service, "withCurrentClient", 7L, replacement, coordinator.generation(7L), mutation);
+        verify(mutation).run();
+    }
+
+    @Test
     void persistentFailuresKeepFiveMinuteDelayAndSuccessResetsBackoff() throws Exception {
         schedule();
         for (int i = 0; i < 9; i++) {

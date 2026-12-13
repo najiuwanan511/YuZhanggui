@@ -50,6 +50,34 @@ class WebSocketTokenServiceImplRenewalTest {
     }
 
     @Test
+    void queuedOldOrCancelledRenewalCannotRunOrRemoveItsReplacement() {
+        var service = new WebSocketTokenServiceImpl();
+        var coordinator = new CredentialUpdateCoordinator();
+        var scheduler = mock(ScheduledExecutorService.class);
+        var operations = mock(OperationLogService.class);
+        var cookies = mock(CookieRefreshService.class);
+        var callbacks = new java.util.ArrayList<Runnable>();
+        doAnswer(call -> {
+            callbacks.add(call.getArgument(0));
+            return mock(ScheduledFuture.class);
+        }).when(scheduler).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.SECONDS));
+        ReflectionTestUtils.setField(service, "credentialUpdateCoordinator", coordinator);
+        ReflectionTestUtils.setField(service, "webSocketScheduler", scheduler);
+        ReflectionTestUtils.setField(service, "operationLogService", operations);
+        ReflectionTestUtils.setField(service, "cookieRefreshService", cookies);
+        ReflectionTestUtils.invokeMethod(service, "scheduleSessionExpiryRenewal", 7L);
+        coordinator.withAccountLock(7L, () -> coordinator.invalidate(7L));
+        ReflectionTestUtils.invokeMethod(service, "scheduleSessionExpiryRenewal", 7L);
+        callbacks.get(0).run();
+        assertTrue(service.isSessionRenewalPending(7L));
+        service.clearAccountRuntimeState(7L);
+        ReflectionTestUtils.invokeMethod(service, "scheduleSessionExpiryRenewal", 7L);
+        callbacks.get(1).run();
+        assertTrue(service.isSessionRenewalPending(7L));
+        org.mockito.Mockito.verifyNoInteractions(cookies);
+    }
+
+    @Test
     void sessionExpiryStartsPromptCoalescedRenewalAndReconnects() {
         WebSocketTokenServiceImpl service = new WebSocketTokenServiceImpl();
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);

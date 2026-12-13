@@ -70,6 +70,9 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
     @Autowired
     private CaptchaAttemptDiagnostics captchaDiagnostics;
 
+    @Autowired
+    private ConnectionIncidents connectionIncidents = new ConnectionIncidents();
+
     @Autowired(required = false)
     private com.yuzhanggui.service.EmailNotifyService emailNotifyService;
 
@@ -174,7 +177,8 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                             .last("LIMIT 1")
             );
 
-            if (cookie == null || cookie.getCookieText() == null) {
+            if (cookie == null || cookie.getCookieText() == null || cookie.getCookieText().isBlank()) {
+                recordCookieCheck(accountId, ConnectionIncidents.Reason.COOKIE_MISSING);
                 log.warn("【账号{}】未找到Cookie", accountId);
                 return false;
             }
@@ -218,6 +222,7 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
 
             try (Response response = httpClient.newCall(request).execute()) {
                 if (!response.isSuccessful()) {
+                    recordCookieCheck(accountId, ConnectionIncidents.Reason.PLATFORM_HTTP_ERROR);
                     log.warn("【账号{}】检查登录状态失败: HTTP {}, 准备重试... (重试次数: {}/2)", 
                             accountId, response.code(), retryCount + 1);
                     Thread.sleep(500);
@@ -236,6 +241,7 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                     responseBody.contains("FAIL_SYS_USER_VALIDATE"));
 
                 if (isRiskControl) {
+                    recordCookieCheck(accountId, ConnectionIncidents.Reason.VERIFICATION_REQUIRED);
                     if (captchaDiagnostics != null) captchaDiagnostics.required(accountId);
                     log.error("【账号{}】❌ hasLogin触发风控（响应内容已隐藏）", accountId);
                     log.error("【账号{}】系统目前无法自动解决，请进入闲鱼网页版-点击消息-过滑块-复制最新的Cookie", accountId);
@@ -269,8 +275,7 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                         log.error("【账号{}】发送风控验证邮件通知失败", accountId, e);
                     }
 
-                    throw new com.yuzhanggui.exception.CaptchaRequiredException(
-                        "触发风控，请进入闲鱼网页版过滑块后更新Cookie");
+                    return false;
                 }
 
                 @SuppressWarnings("unchecked")
@@ -336,7 +341,9 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
 
                     return true;
                 } else {
-                    log.warn("【账号{}】⚠️ 登录状态无效，准备重试... (重试次数: {}/2)", accountId, retryCount + 1);
+                    recordCookieCheck(accountId, content != null && Boolean.FALSE.equals(content.get("success"))
+                            ? ConnectionIncidents.Reason.LOGIN_NOT_CONFIRMED : ConnectionIncidents.Reason.UNKNOWN);
+                    log.warn("【账号{}】⚠️ 登录状态未确认，准备重试... (重试次数: {}/2)", accountId, retryCount + 1);
 
                     // 只有在主动保活时才记录操作日志
                     if (logOperation) {
@@ -355,7 +362,11 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                 }
             }
 
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return false;
         } catch (Exception e) {
+            recordCookieCheck(accountId, ConnectionIncidents.failureReason(e));
             log.error("【账号{}】检查登录状态异常，准备重试... (重试次数: {}/2)", accountId, retryCount + 1, e);
 
             // 只有在主动保活时才记录操作日志
@@ -374,9 +385,14 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                 Thread.sleep(500);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
+                return false;
             }
             return doCheckLoginStatusWithRetry(accountId, retryCount + 1, logOperation);
         }
+    }
+
+    private void recordCookieCheck(Long accountId, ConnectionIncidents.Reason reason) {
+        connectionIncidents.record(accountId, ConnectionIncidents.Stage.COOKIE_CHECK, reason);
     }
 
     @Override
@@ -386,7 +402,14 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                 log.info("【账号{}】开始刷新Cookie...", accountId);
 
                 // 通过hasLogin接口刷新Cookie
+                var before = connectionIncidents.get(accountId);
                 boolean success = doCheckLoginStatus(accountId, true); // 主动刷新，记录日志
+                var failure = connectionIncidents.get(accountId);
+                if (!success && (Thread.currentThread().isInterrupted()
+                        || (failure != null && failure != before
+                        && failure.reason() == ConnectionIncidents.Reason.VERIFICATION_REQUIRED))) {
+                    return false;
+                }
                 if (!success) {
                     log.warn("【账号{}】hasLogin刷新失败，开始触发浏览器兜底刷新Cookie", accountId);
                     operationLogService.log(accountId,

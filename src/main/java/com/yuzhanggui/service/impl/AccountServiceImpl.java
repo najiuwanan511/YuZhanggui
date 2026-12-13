@@ -583,6 +583,11 @@ public class AccountServiceImpl implements AccountService {
                 log.warn("账号不存在: accountId={}", accountId);
                 return false;
             }
+            if (account.getUnb() != null && !account.getUnb().isBlank()
+                    && !java.util.Objects.equals(account.getUnb(), unb)) {
+                log.warn("凭证身份与目标账号不一致: accountId={}", accountId);
+                return false;
+            }
             
             account.setUnb(unb);
             account.setUpdatedTime(getCurrentTimeString());
@@ -621,6 +626,8 @@ public class AccountServiceImpl implements AccountService {
             }
 
             orderMapper.resumeBuyerVerificationTasks(accountId);
+            // Invalidate queued work while the caller still holds the account lock.
+            credentialUpdateCoordinator.invalidate(accountId);
             return true;
 
         } catch (Exception e) {

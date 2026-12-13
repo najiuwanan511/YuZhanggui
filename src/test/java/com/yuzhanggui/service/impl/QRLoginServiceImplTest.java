@@ -136,6 +136,8 @@ class QRLoginServiceImplTest {
         when(webSocketService.restartAfterCredentialUpdate(7L)).thenReturn(true);
 
         ReflectionTestUtils.setField(service, "accountService", accountService);
+        ReflectionTestUtils.setField(service, "accountMapper", mock(com.yuzhanggui.mapper.XianyuAccountMapper.class));
+        ReflectionTestUtils.setField(service, "credentialUpdateCoordinator", new CredentialUpdateCoordinator());
         ReflectionTestUtils.setField(service, "webSocketService", webSocketService);
 
         QRLoginSession session = new QRLoginSession("session-recovery");
@@ -145,8 +147,84 @@ class QRLoginServiceImplTest {
         cookies.put("_m_h5_tk", "fresh_1");
         session.getCookies().putAll(cookies);
 
-        ReflectionTestUtils.invokeMethod(service, "saveCookieToDatabase", session);
+        ReflectionTestUtils.invokeMethod(service, "completeLogin", session);
+        assertEquals("success", session.getStatus());
 
         verify(webSocketService).restartAfterCredentialUpdate(7L);
+    }
+
+    @Test
+    void targetedQrRejectsAnotherAccountWithoutWritingCredentials() {
+        var fixture = new TargetedFixture();
+        var session = fixture.session("other-account");
+        fixture.complete(session);
+        assertEquals("error", session.getStatus());
+        assertTrue(session.getCompletionError().contains("不一致"));
+        org.mockito.Mockito.verifyNoInteractions(fixture.accounts, fixture.socket);
+    }
+
+    @Test
+    void matchingQrOnlyWritesTheTargetBeforeRestartingItsConnection() {
+        var fixture = new TargetedFixture();
+        var session = fixture.session("target-account");
+        when(fixture.accounts.updateAccountCookie(7L, "target-account", "unb=target-account")).thenReturn(true);
+        fixture.complete(session);
+        assertEquals("success", session.getStatus());
+        var order = org.mockito.Mockito.inOrder(fixture.accounts, fixture.socket);
+        order.verify(fixture.accounts).updateAccountCookie(7L, "target-account", "unb=target-account");
+        order.verify(fixture.socket).restartAfterCredentialUpdate(7L);
+        order.verifyNoMoreInteractions();
+    }
+
+    @Test
+    void olderQrCannotOverwriteANewerAuthorization() {
+        var fixture = new TargetedFixture();
+        var session = fixture.session("target-account");
+        fixture.coordinator.withAccountLock(7L, () -> fixture.coordinator.invalidate(7L));
+        fixture.complete(session);
+        assertEquals("error", session.getStatus());
+        assertTrue(session.getCompletionError().contains("已被更新"));
+        org.mockito.Mockito.verifyNoInteractions(fixture.accounts, fixture.socket);
+    }
+
+    @Test
+    void failedSaveDoesNotReportConfirmationOrRestart() {
+        var fixture = new TargetedFixture();
+        var session = fixture.session("target-account");
+        fixture.complete(session);
+        assertEquals("error", session.getStatus());
+        assertTrue(session.getCompletionError().contains("保存失败"));
+        org.mockito.Mockito.verifyNoInteractions(fixture.socket);
+    }
+
+    private static class TargetedFixture {
+        final QRLoginServiceImpl service = new QRLoginServiceImpl();
+        final AccountService accounts = mock(AccountService.class);
+        final WebSocketService socket = mock(WebSocketService.class);
+        final CredentialUpdateCoordinator coordinator = new CredentialUpdateCoordinator();
+
+        TargetedFixture() {
+            var mapper = mock(com.yuzhanggui.mapper.XianyuAccountMapper.class);
+            var account = new com.yuzhanggui.entity.XianyuAccount();
+            account.setUnb("target-account");
+            when(mapper.selectById(7L)).thenReturn(account);
+            ReflectionTestUtils.setField(service, "accountMapper", mapper);
+            ReflectionTestUtils.setField(service, "accountService", accounts);
+            ReflectionTestUtils.setField(service, "webSocketService", socket);
+            ReflectionTestUtils.setField(service, "credentialUpdateCoordinator", coordinator);
+        }
+
+        QRLoginSession session(String unb) {
+            var session = new QRLoginSession("targeted-fixture");
+            session.setUnb(unb);
+            session.getCookies().put("unb", unb);
+            session.setTargetAccountId(7L);
+            session.setCredentialGeneration(coordinator.currentRevision());
+            return session;
+        }
+
+        void complete(QRLoginSession session) {
+            ReflectionTestUtils.invokeMethod(service, "completeLogin", session);
+        }
     }
 }

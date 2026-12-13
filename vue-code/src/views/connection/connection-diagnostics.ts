@@ -41,17 +41,59 @@ export function requiresVerification(status?: WebSocketStatus | null) {
   return status?.captchaRequired === true || status?.tokenRenewalState === 'VERIFICATION_REQUIRED'
 }
 
-function timestamp(value?: number) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return null
-  const date = new Date(value)
+export const failureStages = {
+  COOKIE_CHECK: 'Cookie 登录检查',
+  COOKIE_RENEWAL: 'Cookie 续期',
+  TOKEN_REFRESH: '消息 Token 获取',
+  RECONNECT: '消息连接',
+} as const
+
+export const failureReasons = {
+  COOKIE_MISSING: '未找到 Cookie',
+  COOKIE_EXPIRED: 'Cookie 已过期或不可用',
+  VERIFICATION_REQUIRED: '平台要求人工安全验证',
+  NETWORK_TIMEOUT: '网络请求超时',
+  NETWORK_FAILURE: '网络请求失败',
+  PLATFORM_HTTP_ERROR: '平台 HTTP 请求失败',
+  LOGIN_NOT_CONFIRMED: '平台未确认登录状态',
+  TOKEN_UNAVAILABLE: '未取得消息 Token',
+  RECONNECT_FAILED: '消息连接建立失败',
+  UNKNOWN: '原因未分类',
+} as const
+
+function allowlisted<T extends Record<string, string>>(labels: T, value?: string) {
+  return value && Object.prototype.hasOwnProperty.call(labels, value) ? value as keyof T : null
+}
+
+function accountKey(value: unknown): string | null {
+  const key = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value
+  return typeof key === 'string' && /^[1-9]\d{0,18}$/.test(key) ? key : null
+}
+
+export function sameAccount(left: unknown, right: unknown) {
+  const key = accountKey(left)
+  return key !== null && key === accountKey(right)
+}
+
+function timestamp(value?: number | string) {
+  const epoch = typeof value === 'string' && /^\d{1,16}$/.test(value) ? Number(value) : value
+  if (typeof epoch !== 'number' || !Number.isFinite(epoch)) return null
+  const date = new Date(epoch)
   return Number.isNaN(date.getTime()) ? null : date.toISOString()
+}
+
+export function lastConnectionFailure(status?: WebSocketStatus | null) {
+  const stage = allowlisted(failureStages, status?.lastFailureStage)
+  const reason = allowlisted(failureReasons, status?.lastFailureReason)
+  const at = timestamp(status?.lastFailureAt)
+  return stage && reason && at ? { stage, reason, at } : null
 }
 
 export function connectionDiagnostic(status: WebSocketStatus, checkedAt: number, stale: boolean) {
   const code = renewalCode(status.tokenRenewalState)
   return {
-    schemaVersion: 1,
-    accountId: status.xianyuAccountId,
+    schemaVersion: 2,
+    accountId: accountKey(status.xianyuAccountId),
     checkedAt: timestamp(checkedAt),
     stale,
     messageConnection: status.connected ? 'CONNECTED' : 'DISCONNECTED',
@@ -60,5 +102,6 @@ export function connectionDiagnostic(status: WebSocketStatus, checkedAt: number,
     renewalUpdatedAt: timestamp(status.tokenRenewalUpdatedAt),
     renewalNextRetryAt: timestamp(status.tokenRenewalNextRetryAt),
     verificationRequired: requiresVerification(status),
+    lastFailure: lastConnectionFailure(status),
   }
 }

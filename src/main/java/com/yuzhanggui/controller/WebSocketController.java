@@ -23,6 +23,14 @@ import org.springframework.web.bind.annotation.*;
 public class WebSocketController {
 
     @Autowired
+    private com.yuzhanggui.service.impl.CredentialUpdateCoordinator credentialUpdateCoordinator =
+            new com.yuzhanggui.service.impl.CredentialUpdateCoordinator();
+
+    @Autowired
+    private com.yuzhanggui.service.impl.ConnectionIncidents connectionIncidents =
+            new com.yuzhanggui.service.impl.ConnectionIncidents();
+
+    @Autowired
     private WebSocketService webSocketService;
 
     /**
@@ -444,13 +452,21 @@ public class WebSocketController {
             respDTO.setTokenRenewalMessage(renewalStatus.message());
             respDTO.setTokenRenewalUpdatedAt(renewalStatus.updatedAt());
             respDTO.setTokenRenewalNextRetryAt(renewalStatus.nextRetryAt());
+            var incident = connectionIncidents.get(reqDTO.getXianyuAccountId());
+            if (incident != null) {
+                respDTO.setLastFailureStage(incident.stage().name());
+                respDTO.setLastFailureReason(incident.reason().name());
+                respDTO.setLastFailureAt(incident.at());
+            }
             boolean captchaPending = webSocketTokenService.isCaptchaPending(reqDTO.getXianyuAccountId());
             if (!captchaPending) {
                 // A verification hold is persisted even though challenge URLs and renewal state are in memory.
                 XianyuAccount account = applicationContext
                         .getBean(com.yuzhanggui.mapper.XianyuAccountMapper.class)
                         .selectById(reqDTO.getXianyuAccountId());
-                captchaPending = account != null && Integer.valueOf(-2).equals(account.getStatus());
+                captchaPending = account != null && Integer.valueOf(-2).equals(account.getStatus())
+                        && (incident == null || incident.reason()
+                        == com.yuzhanggui.service.impl.ConnectionIncidents.Reason.VERIFICATION_REQUIRED);
             }
             respDTO.setCaptchaRequired(captchaPending);
             respDTO.setCaptchaUrl(webSocketTokenService.getCaptchaUrl(reqDTO.getXianyuAccountId()));
@@ -664,15 +680,14 @@ public class WebSocketController {
             // 更新Cookie
             com.yuzhanggui.service.AccountService accountService = 
                     applicationContext.getBean(com.yuzhanggui.service.AccountService.class);
-            boolean updated = accountService.updateAccountCookie(reqDTO.getXianyuAccountId(), unb, reqDTO.getCookieText());
-            if (!updated) {
-                return ResultObject.failed("Cookie更新失败");
-            }
-
+            Long accountId = reqDTO.getXianyuAccountId();
             boolean accountDisabled = Integer.valueOf(0).equals(account.getStatus());
-            // Cookie保存成功后立即清理旧凭证状态并重建连接
-            boolean connected = !accountDisabled
-                    && webSocketService.restartAfterCredentialUpdate(reqDTO.getXianyuAccountId());
+            Boolean recovery = credentialUpdateCoordinator.withAccountLock(accountId, () -> {
+                if (!accountService.updateAccountCookie(accountId, unb, reqDTO.getCookieText())) return null;
+                return !accountDisabled && webSocketService.restartAfterCredentialUpdate(accountId);
+            });
+            if (recovery == null) return ResultObject.failed("Cookie更新失败");
+            boolean connected = recovery;
             boolean needVerification = !accountDisabled && !connected
                     && webSocketTokenService.isCaptchaPending(reqDTO.getXianyuAccountId());
             
@@ -1058,6 +1073,9 @@ public class WebSocketController {
         private String tokenRenewalMessage;
         private Long tokenRenewalUpdatedAt;
         private Long tokenRenewalNextRetryAt;
+        private String lastFailureStage;
+        private String lastFailureReason;
+        private Long lastFailureAt;
         private Boolean captchaRequired;
         private String captchaUrl;
         private Boolean captchaRemoteEnabled;

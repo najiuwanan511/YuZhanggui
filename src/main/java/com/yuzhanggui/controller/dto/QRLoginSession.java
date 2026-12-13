@@ -22,6 +22,9 @@ public class QRLoginSession {
     private String verificationUrl;
     private volatile String verificationQrCodeUrl;
     private volatile String verificationMessage;
+    private Long targetAccountId;
+    private long credentialGeneration;
+    private String completionError;
     
     public QRLoginSession(String sessionId) {
         this.sessionId = sessionId;

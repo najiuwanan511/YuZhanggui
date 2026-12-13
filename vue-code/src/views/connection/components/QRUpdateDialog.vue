@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { generateQRCode, getQRCodeStatus, getQRCodeCookies } from '@/api/qrlogin'
+import { generateQRCode, getQRCodeStatus } from '@/api/qrlogin'
 import { showSuccess, showError } from '@/utils'
 import type { QRLoginSession } from '@/types'
 
@@ -37,7 +37,7 @@ let generationId = 0
 let generatedAt = 0
 let quickExpiryRetries = 0
 
-watch(() => props.modelValue, (newVal) => {
+watch([() => props.modelValue, () => props.accountId], ([newVal]) => {
   if (newVal) {
     quickExpiryRetries = 0
     resetQRState()
@@ -64,7 +64,7 @@ const generateQR = async (automaticRetry = false) => {
   resetQRState()
   isGenerating.value = true
   try {
-    const response = await generateQRCode()
+    const response = await generateQRCode(props.accountId)
     if (currentGeneration !== generationId || !props.modelValue) return
     if (response.code === 0 || response.code === 200) {
       qrCodeUrl.value = response.data?.qrCodeUrl || ''
@@ -107,15 +107,17 @@ const startPolling = (currentGeneration: number, currentSessionId: string) => {
 
         switch (data?.status) {
           case 'pending':
-            statusText.value = '等待扫码...'
+            statusText.value = data.message || '等待扫码...'
             break
           case 'scanned':
             statusText.value = '已扫码，等待确认...'
             break
           case 'confirmed':
-            statusText.value = '登录成功！正在更新Cookie和Token...'
+            statusText.value = '凭证已保存'
             stopPolling()
-            await handleLoginSuccess(currentGeneration, currentSessionId)
+            showSuccess('当前账号的扫码凭证已保存，连接正在恢复')
+            emit('success')
+            handleClose()
             break
           case 'expired':
             statusText.value = '二维码已过期'
@@ -153,40 +155,6 @@ const stopPolling = () => {
     pollTimer = null
   }
   pollRequestPending = false
-}
-
-const handleLoginSuccess = async (currentGeneration: number, currentSessionId: string) => {
-  try {
-    // 1. 获取Cookie
-    const cookieRes = await getQRCodeCookies(currentSessionId)
-    if (currentGeneration !== generationId || !props.modelValue) return
-    if (cookieRes.code !== 0 && cookieRes.code !== 200) {
-      showError(cookieRes.msg || '获取Cookie失败')
-      handleClose()
-      return
-    }
-
-    // 2. 直接使用返回的Cookie字符串和UNB
-    const cookieText = cookieRes.data?.cookies || ''
-    if (!cookieText) {
-      showError('Cookie为空，请重试')
-      handleClose()
-      return
-    }
-
-    // 二维码确认时后端已经保存 Cookie，并启动该账号的凭证恢复流程。
-    // 这里不要再次调用 /websocket/updateCookie，否则会并发触发第二次重连。
-    showSuccess('扫码成功，Cookie 已保存，连接正在后台恢复')
-
-    emit('success')
-    handleClose()
-
-  } catch (error: any) {
-    if (currentGeneration !== generationId || !props.modelValue) return
-    console.error('更新失败:', error)
-    showError(error.message || '更新失败')
-    handleClose()
-  }
 }
 
 onBeforeUnmount(() => {

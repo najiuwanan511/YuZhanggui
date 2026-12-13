@@ -11,6 +11,21 @@ import java.util.function.Supplier;
 public class CredentialUpdateCoordinator {
 
     private final ConcurrentHashMap<Long, ReentrantLock> accountLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Long> generations = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong revision = new java.util.concurrent.atomic.AtomicLong();
+
+    public long currentRevision() {
+        return revision.get();
+    }
+
+    public long generation(Long accountId) {
+        return accountId == null ? 0 : generations.getOrDefault(accountId, 0L);
+    }
+
+    // Call while holding the account lock, before replacing explicit login credentials.
+    public void invalidate(Long accountId) {
+        generations.put(accountId, revision.incrementAndGet());
+    }
 
     public <T> T withAccountLock(Long accountId, Supplier<T> action) {
         if (accountId == null) {

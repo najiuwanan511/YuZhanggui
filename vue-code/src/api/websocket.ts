@@ -3,7 +3,7 @@ import type { ApiResponse } from '@/types';
 
 // WebSocket连接状态
 export interface WebSocketStatus {
-  xianyuAccountId: number;
+  xianyuAccountId: number | string;
   connected: boolean;
   status: string;
   cookieStatus?: number;      // Cookie状态 1:有效 2:过期 3:失效
@@ -18,8 +18,11 @@ export interface WebSocketStatus {
   tokenLastRefreshTime?: number;
   tokenRenewalState?: string;
   tokenRenewalMessage?: string;
-  tokenRenewalUpdatedAt?: number;
-  tokenRenewalNextRetryAt?: number;   // Token过期时间戳（毫秒）
+  tokenRenewalUpdatedAt?: number | string;
+  tokenRenewalNextRetryAt?: number | string;
+  lastFailureStage?: string;
+  lastFailureReason?: string;
+  lastFailureAt?: number | string;
   captchaRequired?: boolean;
   captchaUrl?: string;
   captchaRemoteEnabled?: boolean;
