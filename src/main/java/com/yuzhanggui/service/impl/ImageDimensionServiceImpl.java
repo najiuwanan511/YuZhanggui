@@ -5,7 +5,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.MemoryCacheImageInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.net.InetAddress;
@@ -87,11 +88,21 @@ public class ImageDimensionServiceImpl implements ImageDimensionService {
     }
 
     static ImageDimensions readDimensions(byte[] data) throws Exception {
-        BufferedImage image = ImageIO.read(new ByteArrayInputStream(data));
-        if (image == null || image.getWidth() <= 0 || image.getHeight() <= 0) {
-            throw new IllegalArgumentException("不是可识别的图片");
+        // Delivery needs only metadata. Avoid allocating a full decoded pixel raster.
+        try (var stream = new MemoryCacheImageInputStream(new ByteArrayInputStream(data))) {
+            var readers = ImageIO.getImageReaders(stream);
+            if (!readers.hasNext()) throw new IllegalArgumentException("不是可识别的图片");
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(stream, true, true);
+                int width = reader.getWidth(0);
+                int height = reader.getHeight(0);
+                if (width <= 0 || height <= 0) throw new IllegalArgumentException("图片尺寸无效");
+                return new ImageDimensions(width, height);
+            } finally {
+                reader.dispose();
+            }
         }
-        return new ImageDimensions(image.getWidth(), image.getHeight());
     }
 
     private URI validatePublicImageUri(String imageUrl) throws Exception {

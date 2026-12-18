@@ -7,6 +7,7 @@ import com.microsoft.playwright.Playwright;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.beans.factory.annotation.Value;
 
@@ -14,6 +15,9 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -25,6 +29,12 @@ public class PlaywrightManager {
     private volatile Browser browser;
     private final ReentrantLock lock = new ReentrantLock();
     private volatile boolean initialized = false;
+    // Guard the idle clock and membership with the same lock as browser creation.
+    private final Set<BrowserContext> activeContexts = Collections.newSetFromMap(new IdentityHashMap<>());
+    private long idleSinceNanos;
+
+    @Value("${app.captcha.browser-idle-seconds:300}")
+    private long browserIdleSeconds = 300;
 
     @Value("${app.captcha.browser-headless:true}")
     private boolean browserHeadless;
@@ -84,16 +94,57 @@ public class PlaywrightManager {
         lock.lock();
         try {
             ensureBrowserReady();
-            return browser.newContext(contextOptions(accountId));
+            return openContext(accountId);
         } catch (Exception e) {
+            if (!activeContexts.isEmpty() && browser != null && browser.isConnected()) {
+                throw new IllegalStateException("创建浏览器上下文失败，保留其他正在使用的页面", e);
+            }
             log.error("创建BrowserContext失败，尝试重建浏览器实例", e);
             try {
                 rebuild();
-                return browser.newContext(contextOptions(accountId));
+                return openContext(accountId);
             } catch (Exception ex) {
+                closeQuietly();
                 log.error("重建浏览器后仍然失败", ex);
                 throw new RuntimeException("Playwright浏览器不可用", ex);
             }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private BrowserContext openContext(Long accountId) throws Exception {
+        BrowserContext context = browser.newContext(contextOptions(accountId));
+        try {
+            context.onClose(this::contextClosed);
+            activeContexts.add(context);
+        } catch (RuntimeException error) {
+            context.close();
+            throw error;
+        }
+        return context;
+    }
+
+    private void contextClosed(BrowserContext context) {
+        lock.lock();
+        try {
+            if (activeContexts.remove(context) && activeContexts.isEmpty()) {
+                idleSinceNanos = System.nanoTime();
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    // Do not call Playwright from the scheduler while any context is in use.
+    @Scheduled(fixedDelay = 30_000, initialDelay = 30_000)
+    void releaseIdleBrowser() {
+        if (browserIdleSeconds <= 0 || !lock.tryLock()) return;
+        try {
+            if (browser == null || !activeContexts.isEmpty()) return;
+            if (System.nanoTime() - idleSinceNanos < TimeUnit.SECONDS.toNanos(browserIdleSeconds)) return;
+            closeQuietly();
+            log.info("已释放空闲浏览器和驱动进程");
         } finally {
             lock.unlock();
         }
@@ -136,6 +187,7 @@ public class PlaywrightManager {
         if (browser != null && browser.isConnected()) {
             return;
         }
+        if (browser != null) closeQuietly();
         log.info("Playwright浏览器未就绪或已断开，开始初始化...");
         doInit();
     }
@@ -204,6 +256,7 @@ public class PlaywrightManager {
             }
         } catch (Exception ignored) {
         }
+        activeContexts.clear();
         browser = null;
         playwright = null;
         initialized = false;
@@ -222,19 +275,28 @@ public class PlaywrightManager {
     }
 
     public boolean isInitialized() {
-        return initialized && browser != null && browser.isConnected();
+        Browser current = browser;
+        return initialized && current != null && current.isConnected();
     }
 
     public void cleanTempFiles() {
+        if (!lock.tryLock()) return;
         try {
-            Path tmpDir = Paths.get(System.getProperty("java.io.tmpdir"));
+            if (browser != null || playwright != null) return;
+            cleanUnusedTempFiles();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void cleanUnusedTempFiles() {
+        try (var files = Files.list(Paths.get(System.getProperty("java.io.tmpdir")))) {
             long now = System.currentTimeMillis();
             long thresholdMs = TimeUnit.HOURS.toMillis(1);
             long[] deletedCount = {0};
             long[] deletedSize = {0};
 
-            Files.list(tmpDir)
-                    .filter(path -> {
+            files.filter(path -> {
                         String name = path.getFileName().toString();
                         return name.startsWith("playwright") || name.contains("chromium")
                                 || name.startsWith("core.") || name.endsWith(".pipe")

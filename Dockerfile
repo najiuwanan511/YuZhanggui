@@ -85,7 +85,7 @@ RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 EXPOSE 12400 7900
 
 # 环境变量
-ENV JAVA_OPTS="-XX:MaxRAMPercentage=65 -XX:InitialRAMPercentage=20 -XX:+ExitOnOutOfMemoryError"
+ENV JAVA_OPTS="-XX:MaxRAMPercentage=65 -Xms96m -XX:+ExitOnOutOfMemoryError"
 ENV SERVER_PORT=12400
 ENV PLAYWRIGHT_BROWSERS_PATH=/app/ms-playwright
 ENV APP_GIT_SHA=${APP_GIT_SHA}

@@ -1,37 +1,49 @@
-name: Publish container image
+name: Publish tested image and online update
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
     inputs:
       tag:
         description: Git tag to publish
         required: true
-        default: v1.0.0
+        type: string
+
+concurrency:
+  group: yuzhanggui-production-release
+  cancel-in-progress: false
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   REGISTRY: ghcr.io
   IMAGE_NAME: najiuwanan511/yuzhanggui
 
 jobs:
   publish:
-    name: Build and publish
+    name: Build and publish image
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     steps:
       - name: 检出发布版本
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+          fetch-depth: 0
 
       - name: 校验发布版本与源码一致
-        env:
-          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
-        run: python3 deploy/validate-release-version.py "$RELEASE_TAG"
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse HEAD)" = "$(git rev-parse refs/remotes/origin/main)"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$(git rev-parse HEAD)" = "$GITHUB_SHA"; fi
+          python3 deploy/validate-release-version.py "$RELEASE_TAG"
 
       - name: 配置 Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -47,7 +59,7 @@ jobs:
         id: image
         shell: bash
         run: |
-          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}"
+          TAG="$RELEASE_TAG"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
@@ -72,17 +84,27 @@ jobs:
           cache-to: type=gha,mode=max
   release-artifacts:
     name: Build release JAR
+    outputs:
+      jar_sha: ${{ steps.artifact.outputs.jar_sha }}
+      revision: ${{ steps.artifact.outputs.revision }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: 检出发布版本
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+          fetch-depth: 0
 
       - name: 校验发布版本与源码一致
-        env:
-          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
-        run: python3 deploy/validate-release-version.py "$RELEASE_TAG"
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse HEAD)" = "$(git rev-parse refs/remotes/origin/main)"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$(git rev-parse HEAD)" = "$GITHUB_SHA"; fi
+          python3 deploy/validate-release-version.py "$RELEASE_TAG"
 
       - name: 配置 Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -95,6 +117,7 @@ jobs:
         working-directory: vue-code
         run: |
           npm ci
+          npm run test:connection
           npm run type-check
           npm run build
 
@@ -121,15 +144,51 @@ jobs:
         id: artifact
         shell: bash
         run: |
-          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}"
+          TAG="$RELEASE_TAG"
           VERSION="${TAG#v}"
           JAR="yuzhanggui-${VERSION}.jar"
           cp target/yuzhanggui.jar "$JAR"
           sha256sum "$JAR" > SHA256SUMS.txt
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "jar=${JAR}" >> "$GITHUB_OUTPUT"
+          echo "jar_sha=$(cut -d' ' -f1 SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: 上传 JAR 与校验文件
+      - name: 上传到发布草稿，已发布版本禁止覆盖
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ steps.artifact.outputs.tag }}" "${{ steps.artifact.outputs.jar }}" SHA256SUMS.txt --clobber
+          JAR: ${{ steps.artifact.outputs.jar }}
+        shell: bash
+        run: |
+          if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft > draft.txt; then
+            test "$(cat draft.txt)" = true
+          else
+            python3 deploy/release-notes.py "$RELEASE_TAG" > notes.md
+            gh release create "$RELEASE_TAG" --draft --verify-tag --title "鱼掌柜 $RELEASE_TAG" --notes-file notes.md
+          fi
+          gh release upload "$RELEASE_TAG" "$JAR" SHA256SUMS.txt --clobber
+
+  release:
+    name: Publish verified release
+    needs: [publish, release-artifacts]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 确认标签、主分支、唯一 JAR 和摘要后转为正式版
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_SHA: ${{ needs.release-artifacts.outputs.jar_sha }}
+          REVISION: ${{ needs.release-artifacts.outputs.revision }}
+        shell: bash
+        run: |
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$REVISION"
+          test "$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)" = "$REVISION"
+          JAR="yuzhanggui-${RELEASE_TAG#v}.jar"
+          ID=$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)
+          gh api "repos/$GH_REPO/releases/$ID" | jq -e --arg jar "$JAR" --arg digest "sha256:$EXPECTED_SHA" '
+            .draft and (.assets | length == 2)
+            and any(.assets[]; .name == $jar and .size > 0 and .digest == $digest)
+            and any(.assets[]; .name == "SHA256SUMS.txt" and .size > 0)'
+          gh release edit "$RELEASE_TAG" --draft=false --latest

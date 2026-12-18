@@ -6,7 +6,7 @@
 
 商品、订单、卡券、发货、客服与自动化，收进一个后台
 
-<img src="https://img.shields.io/badge/version-1.0.16-2f81f7" alt="version">
+<img src="https://img.shields.io/badge/version-1.0.17-2f81f7" alt="version">
 <img src="https://img.shields.io/badge/Java-21-ED8B00" alt="Java 21">
 <img src="https://img.shields.io/badge/Vue-3-42b883" alt="Vue 3">
 <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker Compose">
@@ -98,6 +98,14 @@ chmod +x install.sh
 
 支持 `systemd` 的宿主机（如飞牛 OS）会自动启用网页在线更新代理，之后可在页面顶部"版本详情"里点"立即在线更新"。
 
+### 双账号小主机的内存设置
+
+- 网页更新到 v1.0.17 后，所有浏览器上下文都已关闭时开始计时，默认空闲 300 秒后释放浏览器和驱动，每 30 秒检查一次。手动验证页仍在使用时不会回收。新版 Compose 可用 `CAPTCHA_BROWSER_IDLE_SECONDS=0` 关闭回收。
+- 新装的初始堆是 96 MiB，最大堆比例不变。这里说的是 Java 堆，不是容器总内存。旧部署的网页更新不改 `.env` 或 Compose。如旧值仍为默认值，可先备份 `.env`，仅将 `JAVA_OPTS` 中的 `-XX:InitialRAMPercentage=20` 换成 `-Xms96m`，然后走网页在线更新，代理会在业务空闲时重建 app。勿叠加两个初始堆参数，自定义配置按原值保留。
+- 双账号、低负载机器可额外在 `JAVA_OPTS` 末尾加入 `-XX:TieredStopAtLevel=1` 试用轻量模式。它减少高层即时编译开销，持续高负载的吞吐量可能下降。若订单量大、CPU 持续升高或响应变慢，请移除此参数，下次重建应用容器生效。
+- 新版 Compose 的内置 MySQL 默认 `MYSQL_INNODB_BUFFER_POOL_SIZE=128M`、`MYSQL_MAX_CONNECTIONS=100`。先观察峰值和磁盘读写，不建议仅凭单张截图降低数据库配置。改动数据库参数需要单独备份并安排维护窗口，网页更新不会动数据库容器。
+- 更新前后可用 `docker compose stats --no-stream app mysql` 对比。比较时应保证账号数、业务量一致，关闭操作页面后再等至少 6 分钟。
+
 ### 更新已有部署
 
 ```bash
@@ -186,6 +194,8 @@ docker compose up -d --build
 
 <details>
 <summary><b>在线更新与版本检查</b></summary>
+
+发布者推送与 main 同一提交的正式版本标签（如 `v1.0.17`）后，GitHub Actions 会校验版本、构建镜像和 JAR，并验证草稿中的附件，再公开 Release。失败可重跑工作流；无需在本机浏览器手动发布。
 
 更新代理运行在宿主机的 `systemd` 里，不额外增加容器——Docker 仍然只有应用与 MySQL 两个主要容器。
 

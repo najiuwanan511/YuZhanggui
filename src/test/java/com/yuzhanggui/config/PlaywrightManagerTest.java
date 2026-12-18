@@ -2,6 +2,7 @@ package com.yuzhanggui.config;
 
 import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.BrowserType;
+import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.Playwright;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -9,6 +10,8 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -16,6 +19,11 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class PlaywrightManagerTest {
 
@@ -71,5 +79,63 @@ class PlaywrightManagerTest {
         assertEquals(first, sameAccount);
         assertEquals("account-7.json", first.getFileName().toString());
         org.junit.jupiter.api.Assertions.assertNotEquals(first, anotherAccount);
+    }
+
+    @Test
+    void closesBothProcessesOnlyAfterLastContextHasBeenIdle() {
+        PlaywrightManager manager = new PlaywrightManager();
+        Browser browser = mock(Browser.class);
+        Playwright driver = mock(Playwright.class);
+        ReflectionTestUtils.setField(manager, "browserProfileDir", tempDir.toString());
+        ReflectionTestUtils.setField(manager, "browser", browser);
+        ReflectionTestUtils.setField(manager, "playwright", driver);
+        ReflectionTestUtils.setField(manager, "initialized", true);
+        when(browser.isConnected()).thenReturn(true);
+        BrowserContext a = mock(BrowserContext.class);
+        BrowserContext b = mock(BrowserContext.class);
+        List<Consumer<BrowserContext>> close = new ArrayList<>();
+        for (var context : List.of(a, b)) {
+            doAnswer(call -> { close.add(call.getArgument(0)); return null; }).when(context).onClose(any());
+        }
+        when(browser.newContext(any())).thenReturn(a, b);
+        manager.createContext(1L);
+        manager.createContext(2L);
+        close.get(0).accept(a);
+        expireIdleClock(manager);
+        manager.releaseIdleBrowser();
+        verify(browser, never()).close();
+        close.get(1).accept(b);
+        manager.releaseIdleBrowser();
+        verify(browser, never()).close();
+
+        expireIdleClock(manager);
+        ReflectionTestUtils.setField(manager, "browserIdleSeconds", 0L);
+        manager.releaseIdleBrowser();
+        verify(driver, never()).close();
+        ReflectionTestUtils.setField(manager, "browserIdleSeconds", 300L);
+        manager.releaseIdleBrowser();
+        manager.releaseIdleBrowser();
+        verify(browser).close();
+        verify(driver).close();
+        assertFalse(manager.isInitialized());
+    }
+
+    @Test
+    void failureOpeningAnotherPageDoesNotKillAnActiveContext() {
+        PlaywrightManager manager = new PlaywrightManager();
+        Browser browser = mock(Browser.class);
+        ReflectionTestUtils.setField(manager, "browser", browser);
+        when(browser.isConnected()).thenReturn(true);
+        when(browser.newContext(any())).thenReturn(mock(BrowserContext.class))
+                .thenThrow(new RuntimeException("second page unavailable"));
+        manager.createContext();
+        assertThrows(IllegalStateException.class, manager::createContext);
+        expireIdleClock(manager);
+        manager.releaseIdleBrowser();
+        verify(browser, never()).close();
+    }
+
+    private static void expireIdleClock(PlaywrightManager manager) {
+        ReflectionTestUtils.setField(manager, "idleSinceNanos", System.nanoTime() - TimeUnit.MINUTES.toNanos(6));
     }
 }

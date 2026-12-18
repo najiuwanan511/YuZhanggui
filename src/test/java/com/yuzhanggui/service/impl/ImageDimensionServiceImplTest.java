@@ -29,6 +29,16 @@ class ImageDimensionServiceImplTest {
     }
 
     @Test
+    void readsPngMetadataWithoutDecodingPixelData() throws Exception {
+        BufferedImage source = new BufferedImage(200, 120, BufferedImage.TYPE_INT_ARGB);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        ImageIO.write(source, "png", output);
+        // Signature and IHDR only: pixel decompression would fail on this input.
+        byte[] metadata = java.util.Arrays.copyOf(output.toByteArray(), 33);
+        assertEquals(new ImageDimensions(200, 120), ImageDimensionServiceImpl.readDimensions(metadata));
+    }
+
+    @Test
     void rejectsUnknownImageBytes() {
         assertThrows(Exception.class,
                 () -> ImageDimensionServiceImpl.readDimensions(new byte[] {1, 2, 3}));

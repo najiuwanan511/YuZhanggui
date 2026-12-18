@@ -1,5 +1,8 @@
 server:
   port: 12400
+  tomcat:
+    threads:
+      min-spare: ${HTTP_MIN_SPARE_THREADS:2}
 
 app:
   executor:
@@ -41,6 +44,7 @@ app:
     trust-proxy: ${TRUST_PROXY:false}
   captcha:
     # 验证浏览器按账号创建独立 Context；桌面部署可设为 false 进行人工滑块验证。
+    browser-idle-seconds: ${CAPTCHA_BROWSER_IDLE_SECONDS:300}
     browser-headless: ${CAPTCHA_BROWSER_HEADLESS:false}
     enabled: ${CAPTCHA_BROWSER_ENABLED:true}
     timeout-seconds: ${CAPTCHA_BROWSER_TIMEOUT_SECONDS:120}

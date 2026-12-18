@@ -51,6 +51,12 @@ class OnlineUpdateSourceTest {
         assertTrue(workflow.contains("release-artifacts:"));
         assertTrue(workflow.contains("SHA256SUMS.txt"));
         assertTrue(workflow.contains("gh release upload"));
+        assertTrue(workflow.contains("tags: ['v[0-9]+.[0-9]+.[0-9]+']"));
+        assertFalse(workflow.contains("types: [published]"));
+        assertTrue(workflow.contains("--draft --verify-tag"));
+        assertTrue(workflow.contains("needs: [publish, release-artifacts]"));
+        assertTrue(workflow.contains(".digest == $digest"));
+        assertTrue(workflow.indexOf("gh release edit") > workflow.indexOf(".digest == $digest"));
         assertTrue(dockerfile.contains("UPDATE_JAR_PATH:-/app/update/app.jar"));
     }
 
