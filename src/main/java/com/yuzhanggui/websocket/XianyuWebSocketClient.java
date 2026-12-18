@@ -29,7 +29,7 @@ public class XianyuWebSocketClient extends WebSocketClient {
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final String accountId;
     private final AccountDisplayNameUtils displayNameUtils;
-    private boolean isConnected = false;
+    private volatile boolean isConnected = false;
     
     // 当前用户ID（从Cookie的unb字段获取）
     private String myUserId = null;
@@ -153,6 +153,20 @@ public class XianyuWebSocketClient extends WebSocketClient {
 
     @Override
     public void onMessage(String message) {
+        // A business worker may be waiting for this very receipt. Resolve it on the owning
+        // connection before normal routing; never wait for an available business thread.
+        if (!pendingResponses.isEmpty() && message != null && message.length() <= 65536) {
+            try {
+                Map<?, ?> data = objectMapper.readValue(message, Map.class);
+                if (data != null && data.get("lwp") == null && data.get("code") != null
+                        && data.get("headers") instanceof Map<?, ?> headers && headers.get("mid") != null) {
+                    completePendingResponse(headers.get("mid").toString(),
+                            WebSocketMessageRouter.parseCodeValue(data.get("code")));
+                }
+            } catch (com.fasterxml.jackson.core.JsonProcessingException | NumberFormatException ignored) {
+                // The regular message parser below handles malformed frames.
+            }
+        }
         // 使用信号量控制并发处理（参考Python的_handle_message_with_semaphore）
         messageExecutor.submit(() -> handleMessageWithSemaphore(message));
     }
@@ -647,6 +661,11 @@ public class XianyuWebSocketClient extends WebSocketClient {
      * @return true=服务端返回200或回执超时（消息已提交），false=失败
      */
     public boolean sendMessageWithResult(String cid, String toId, String text, int timeoutSeconds) {
+        return sendMessageWithResult(cid, toId, text, timeoutSeconds, false);
+    }
+
+    public boolean sendMessageWithResult(String cid, String toId, String text, int timeoutSeconds,
+                                         boolean requireReceipt) {
         if (!isConnected) {
             log.error("【账号{}】WebSocket未连接，无法发送消息", accountId);
             return false;
@@ -720,31 +739,7 @@ public class XianyuWebSocketClient extends WebSocketClient {
             body.add(receivers);
             message.put("body", body);
             
-            CompletableFuture<Integer> future = new CompletableFuture<>();
-            pendingResponses.put(mid, future);
-            
-            String messageJson = objectMapper.writeValueAsString(message);
-            log.debug("【账号{}】发送消息帧已生成: mid={}, payloadLength={}", accountId, mid, messageJson.length());
-            send(messageJson);
-            log.info("【账号{}】消息已发送到WebSocket，等待响应: mid={}, timeout={}s", accountId, mid, timeoutSeconds);
-            
-            try {
-                Integer code = future.get(timeoutSeconds, TimeUnit.SECONDS);
-                boolean success = code != null && code == 200;
-                if (success) {
-                    log.info("【账号{}】✅ 消息发送成功(服务端返回200): mid={}", accountId, mid);
-                } else {
-                    log.error("【账号{}】❌ 消息发送失败(服务端返回{}): mid={}", accountId, code, mid);
-                }
-                return success;
-            } catch (java.util.concurrent.TimeoutException e) {
-                // 消息帧已经成功写入已连接的 WebSocket。平台偶发不回传回执时，买家仍可能收到消息；
-                // 此处按“已提交”继续后续发货流程，避免重复补发卡密并阻断自动确认发货。
-                log.warn("【账号{}】消息回执超时（{}秒），消息已提交至平台，按已发送处理: mid={}", accountId, timeoutSeconds, mid);
-                return true;
-            } finally {
-                pendingResponses.remove(mid);
-            }
+            return sendAndAwaitReceipt(mid, objectMapper.writeValueAsString(message), timeoutSeconds, requireReceipt);
             
         } catch (Exception e) {
             log.error("【账号{}】❌ 发送消息失败: cid={}, toId={}", accountId, cid, toId, e);
@@ -867,6 +862,11 @@ public class XianyuWebSocketClient extends WebSocketClient {
      * @return true=服务端返回200或回执超时（消息已提交），false=失败
      */
     public boolean sendImageMessageWithResult(String cid, String toId, String imageUrl, int width, int height, int timeoutSeconds) {
+        return sendImageMessageWithResult(cid, toId, imageUrl, width, height, timeoutSeconds, false);
+    }
+
+    public boolean sendImageMessageWithResult(String cid, String toId, String imageUrl, int width, int height,
+                                              int timeoutSeconds, boolean requireReceipt) {
         if (!isConnected) {
             log.error("{}WebSocket未连接，无法发送图片消息", logPrefix());
             return false;
@@ -946,30 +946,7 @@ public class XianyuWebSocketClient extends WebSocketClient {
             body.add(receivers);
             message.put("body", body);
 
-            CompletableFuture<Integer> future = new CompletableFuture<>();
-            pendingResponses.put(mid, future);
-
-            String messageJson = objectMapper.writeValueAsString(message);
-            send(messageJson);
-            log.info("{}图片消息已发送，等待响应: mid={}", logPrefix(), mid);
-
-            try {
-                Integer code = future.get(timeoutSeconds, TimeUnit.SECONDS);
-                boolean success = code != null && code == 200;
-                if (success) {
-                    log.info("{}✅ 图片消息发送成功(服务端返回200): mid={}", logPrefix(), mid);
-                } else {
-                    log.error("{}❌ 图片消息发送失败(服务端返回{}): mid={}", logPrefix(), code, mid);
-                }
-                return success;
-            } catch (java.util.concurrent.TimeoutException e) {
-                // 图片帧已成功写入已连接的 WebSocket。平台偶发不返回图片回执时，买家仍可能收到图片；
-                // 继续发送后续卡密文字，避免把已送达图片误判为失败而提前终止整笔发货。
-                log.warn("{}图片消息回执超时（10秒），图片已提交至平台，按已发送处理: mid={}", logPrefix(), mid);
-                return true;
-            } finally {
-                pendingResponses.remove(mid);
-            }
+            return sendAndAwaitReceipt(mid, objectMapper.writeValueAsString(message), timeoutSeconds, requireReceipt);
 
         } catch (Exception e) {
             log.error("{}❌ 发送图片消息失败: cid={}, toId={}", logPrefix(), cid, toId, e);
@@ -977,6 +954,25 @@ public class XianyuWebSocketClient extends WebSocketClient {
         }
     }
     
+    private boolean sendAndAwaitReceipt(String mid, String frame, int timeoutSeconds, boolean requireReceipt)
+            throws java.util.concurrent.ExecutionException {
+        var future = new CompletableFuture<Integer>();
+        if (pendingResponses.putIfAbsent(mid, future) != null) return false;
+        try {
+            send(frame);
+            return Integer.valueOf(200).equals(future.get(timeoutSeconds, TimeUnit.SECONDS));
+        } catch (java.util.concurrent.TimeoutException timeout) {
+            // Keep the legacy chat behavior, but never confirm a delivery based on a socket write.
+            log.warn("delivery_receipt accountId={} outcome=TIMEOUT requireReceipt={}", accountId, requireReceipt);
+            return !requireReceipt;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        } finally {
+            pendingResponses.remove(mid, future);
+        }
+    }
+
     /**
      * 生成消息ID (mid)
      * 格式: 随机数(0-999) + 时间戳(毫秒) + " 0"

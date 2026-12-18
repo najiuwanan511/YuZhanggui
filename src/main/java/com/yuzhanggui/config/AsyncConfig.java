@@ -65,6 +65,14 @@ public class AsyncConfig {
         return executor;
     }
 
+    // At most one scan and one delivery per account. Reject before taking a lease.
+    @Bean(name = "deliveryExecutor", destroyMethod = "shutdown")
+    public ExecutorService deliveryExecutor() {
+        return new ThreadPoolExecutor(4, 4, 0L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(100), namedThreadFactory("xys-delivery-"),
+                new ThreadPoolExecutor.AbortPolicy());
+    }
+
     @Bean(name = "websocketMessageExecutor", destroyMethod = "shutdown")
     public ExecutorService websocketMessageExecutor() {
         return new ThreadPoolExecutor(

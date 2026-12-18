@@ -142,11 +142,12 @@ const skuCountMessage = () => {
   if (skuRows.value.length === 1) {
     return '当前只识别到 1 个规格，商品将使用默认发货规则。'
   }
-  return '暂未同步到商品规格；如果闲鱼商品实际有多个规格，请重新同步。'
+  return '本地暂无规格。单规格商品可直接设置默认卡券；多规格商品请先核对规格。'
 }
 
 const syncSkuDetails = async () => {
   if (!props.item || !props.accountId || syncingSkus.value) return
+  if (!window.confirm('将向闲鱼请求最新规格，可能需要平台验证。仅设置发货规则无需同步。继续吗？')) return
   syncingSkus.value = true
   skuSyncFailed.value = false
   skuSyncMessage.value = '正在从闲鱼重新同步商品规格…'
@@ -584,7 +585,7 @@ watch(() => [props.modelValue, props.item?.item.xyGoodId, props.accountId], load
                 <div class="sku-mapping__heading">
                   <div>
                     <strong>按规格指定卡密</strong>
-                    <p>同步闲鱼商品规格后，每个规格可使用独立卡密库；未单独指定时沿用商品默认卡券。</p>
+                    <p>当前显示本地规格。仅在规格缺失或有变动时同步；平台可能要求验证。</p>
                   </div>
                   <div class="sku-mapping__actions">
                     <span>{{ skuRows.length }} 个规格</span>

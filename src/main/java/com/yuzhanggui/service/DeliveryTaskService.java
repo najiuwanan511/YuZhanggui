@@ -9,7 +9,9 @@ public interface DeliveryTaskService {
 
     XianyuGoodsOrder discover(XianyuGoodsOrder order, DeliveryChannel channel);
 
-    List<XianyuGoodsOrder> claimDueTasks(String workerId, int limit);
+    List<Long> findDueDeliveryAccounts();
+
+    XianyuGoodsOrder claimDueTask(Long accountId, String workerId);
 
     void complete(Long taskId, String workerId);
 

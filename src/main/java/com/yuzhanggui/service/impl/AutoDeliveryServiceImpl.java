@@ -265,7 +265,7 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                 return;
             }
             
-            boolean success = webSocketService.sendMessage(accountId, cid, toId, content);
+            boolean success = webSocketService.sendDeliveryMessage(accountId, cid, toId, content);
             
             recordAutoDelivery(accountId, xyGoodsId, buyerUserId, buyerUserName, content, success ? 1 : 0, null, orderId);
             
@@ -551,7 +551,7 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                     pauseBetweenDeliveryTexts(false);
                 }
                 String messageBlacklistReason = blacklistService.blockedMessage(accountId, verifiedBuyerId);
-                if (messageBlacklistReason != null || !webSocketService.sendMessage(accountId, cid, toId, message)) {
+                if (messageBlacklistReason != null || !webSocketService.sendDeliveryMessage(accountId, cid, toId, message)) {
                     if (cardDelivery) {
                             kamiConfigService.markReservationReviewRequired(reservationOrderId);
                     }
@@ -608,7 +608,6 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
             return allowed;
         };
         boolean cardDelivery = false;
-        boolean cardDeliveryAttempted = false;
         boolean anySuccess = false;
         StringBuilder allContent = new StringBuilder();
         try {
@@ -760,7 +759,6 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                     }
                 }
 
-                cardDeliveryAttempted = cardDelivery;
                 String finalBlacklistReason = blacklistService.blockedMessage(accountId, currentOrder.getBuyerUserId());
                 if (finalBlacklistReason != null) {
                     if (cardDelivery) kamiConfigService.releaseReservation(orderId);
@@ -771,7 +769,6 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                 content = messageTemplateRenderer.joinForSingleMessageChannel(content);
                 ensureExecutionAllowed(executionAllowed);
                 ensureExternalAttemptAllowed(externalAttemptAllowed);
-                cardDeliveryAttempted = cardDelivery;
                 DeliveryAttemptResult deliveryResult = orderService.consignDummyDelivery(
                         accountId, orderId, content, imageUrls);
                 ensureExecutionAllowed(executionAllowed);
@@ -826,7 +823,6 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                 }
 
                 ensureExecutionAllowed(executionAllowed);
-                cardDeliveryAttempted = cardDelivery;
                 ImageDeliveryResult imageResult = sendDeliveryImages(
                         accountId, xyGoodsId, cid, toId, deliveryConfig, needHumanLikeDelay,
                         executionAllowed, externalAttemptAllowed);
@@ -854,13 +850,12 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                         pauseBetweenDeliveryTexts(false);
                     }
 
-                    cardDeliveryAttempted = cardDelivery;
                     String finalBlacklistReason = blacklistService.blockedMessage(accountId, currentOrder.getBuyerUserId());
                     ensureExecutionAllowed(executionAllowed);
                     boolean success = false;
                     if (finalBlacklistReason == null) {
                         ensureExternalAttemptAllowed(externalAttemptAllowed);
-                        success = webSocketService.sendMessage(accountId, cid, toId, message);
+                        success = webSocketService.sendDeliveryMessage(accountId, cid, toId, message);
                     }
                     if (success) anySuccess = true;
                     ensureExecutionAllowed(executionAllowed);
@@ -911,8 +906,8 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
 
         } catch (DeliveryLeaseLostException leaseLost) {
             if (cardDelivery) {
-                if (anySuccess || cardDeliveryAttempted) kamiConfigService.markReservationReviewRequired(orderId);
-                else kamiConfigService.releaseReservation(orderId);
+                if (anySuccess || externalSendStarted.get()) kamiConfigService.markReservationReviewRequired(orderId);
+                else if (executionAllowed.getAsBoolean()) kamiConfigService.releaseReservation(orderId);
             }
             if (anySuccess || externalSendStarted.get()) {
                 updateDeliveryRecordState(recordId, expectedLeaseOwner, -1, allContent.toString(),
@@ -922,7 +917,7 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
             return;
         } catch (Exception e) {
             if (cardDelivery) {
-                if (cardDeliveryAttempted) {
+                if (externalSendStarted.get()) {
                     kamiConfigService.markReservationReviewRequired(orderId);
                 } else {
                     kamiConfigService.releaseReservation(orderId);
@@ -1007,7 +1002,7 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                 ImageDimensionService.ImageDimensions dimensions = imageDimensionService.resolve(url);
                 ensureExecutionAllowed(executionAllowed);
                 ensureExternalAttemptAllowed(externalAttemptAllowed);
-                boolean imgSuccess = webSocketService.sendImageMessage(
+                boolean imgSuccess = webSocketService.sendDeliveryImage(
                         accountId, cid, toId, url, dimensions.width(), dimensions.height());
                 if (imgSuccess) {
                     sent++;
@@ -1015,13 +1010,15 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                     sentMessageSaveService.saveManualImageReply(accountId, cid, toId, url, xyGoodsId);
                 } else {
                     failed++;
-                    log.warn("【账号{}】自动发货图片[{}/{}]发送失败: xyGoodsId={}", accountId, i + 1, imageUrls.length, xyGoodsId);
+                    log.warn("【账号{}】发货图片未获确认，停止本次发送", accountId);
+                    break;
                 }
             } catch (DeliveryLeaseLostException leaseLost) {
                 throw leaseLost;
             } catch (Exception e) {
                 failed++;
                 log.error("【账号{}】自动发货图片[{}/{}]发送异常: xyGoodsId={}", accountId, i + 1, imageUrls.length, xyGoodsId, e);
+                break;
             }
         }
         return new ImageDeliveryResult(configured, sent, failed);
@@ -1311,7 +1308,7 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                     return com.yuzhanggui.common.ResultObject.failed(finalBlacklistReason + "，禁止发送发货内容");
                 }
 
-                boolean success = webSocketService.sendMessage(xianyuAccountId, cid, toId, content);
+                boolean success = webSocketService.sendDeliveryMessage(xianyuAccountId, cid, toId, content);
                 if (success) {
                     updateRecordState(record.getId(), 1, content, null);
                     sentMessageSaveService.saveAiAssistantReply(xianyuAccountId, cid, toId, content, xyGoodsId);
@@ -1319,7 +1316,7 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                     return com.yuzhanggui.common.ResultObject.success("自定义发货成功");
                 } else {
                     log.error("【账号{}】自定义发货失败: orderId={}", xianyuAccountId, orderId);
-                    return com.yuzhanggui.common.ResultObject.failed("消息发送失败，原订单发货状态未改变");
+                    return com.yuzhanggui.common.ResultObject.failed("未取得平台确认，请先核对买家消息，勿直接重复发送");
                 }
             } finally {
                 activeManualRedeliveries.remove(activeKey);

@@ -370,6 +370,9 @@ const getDeliveryPresentation = (order: DeliveryRecordItem): StatusPresentation 
   if (status === 'FAILED' || order.state === -1) return { text: '发货失败', tone: 'danger', reason }
   if (status === 'SKIPPED') return { text: '未自动发货', tone: 'muted', reason }
   if (status === 'PROCESSING') return { text: '发货处理中', tone: 'warning' }
+  if (status === 'RETRY_WAIT' && order.lastErrorCode === 'ACCOUNT_RECOVERY_PENDING') {
+    return { text: '等待账号恢复', tone: 'warning', reason }
+  }
   if (status === 'RETRY_WAIT') return {
     text: order.lastErrorCode === 'BUYER_VERIFICATION_PENDING' ? '待重新核验' : '等待重试',
     tone: 'warning',

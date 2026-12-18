@@ -18,8 +18,12 @@ class BuyerVerificationRecoverySqlTest {
         try (var db = database()) {
             String marker = String.join(" ", XianyuGoodsOrderMapper.class.getMethod("markExternalAttemptStarted", Long.class, String.class)
                     .getAnnotation(Update.class).value()).replace("#{id}", "1").replace("#{workerId}", "'worker'");
+            db.createStatement().execute("CREATE TABLE xianyu_account (id BIGINT PRIMARY KEY, status INT)");
+            db.createStatement().execute("INSERT INTO xianyu_account VALUES (7,-2),(8,1)");
             db.createStatement().execute("INSERT INTO xianyu_goods_order (id, delivery_status, lease_owner, lease_expire_time) "
                     + "VALUES (1,'PROCESSING','worker',DATEADD('MINUTE',5,CURRENT_TIMESTAMP))");
+            assertEquals(0, db.createStatement().executeUpdate(marker), "account now requires verification");
+            db.createStatement().execute("UPDATE xianyu_account SET status=1 WHERE id=7");
             assertEquals(1, db.createStatement().executeUpdate(marker));
             for (String state : java.util.List.of("REFUNDING", "REFUNDED", "CLOSED", "PENDING_PAYMENT", "SHIPPED", "COMPLETED")) {
                 db.createStatement().execute("UPDATE xianyu_goods_order SET trade_status='" + state + "'");
@@ -112,17 +116,36 @@ class BuyerVerificationRecoverySqlTest {
             db.createStatement().execute("CREATE TABLE xianyu_account (id BIGINT PRIMARY KEY, status INT)");
             db.createStatement().execute("INSERT INTO xianyu_account VALUES (7,-2),(8,1),(9,0)");
             db.createStatement().execute("INSERT INTO xianyu_goods_order (id,xianyu_account_id,delivery_status) VALUES (1,7,'PENDING'),(2,8,'PENDING'),(3,9,'PENDING')");
-            String sql = String.join(" ", XianyuGoodsOrderMapper.class.getMethod("lockDueTasks", int.class)
-                    .getAnnotation(Select.class).value()).replace("#{limit}", "20");
+            String sql = String.join(" ", XianyuGoodsOrderMapper.class.getMethod("findDueDeliveryAccounts")
+                    .getAnnotation(Select.class).value());
+            String lock = String.join(" ", XianyuGoodsOrderMapper.class.getMethod("lockDueTask", Long.class)
+                    .getAnnotation(Select.class).value()).replace("#{accountId}", "7");
             try (var rows = db.createStatement().executeQuery(sql)) {
-                assertTrue(rows.next()); assertEquals(2, rows.getLong("id"));
+                assertTrue(rows.next()); assertEquals(8, rows.getLong(1));
                 assertFalse(rows.next());
             }
+            try (var rows = db.createStatement().executeQuery(lock)) { assertFalse(rows.next()); }
             db.createStatement().execute("UPDATE xianyu_account SET status=1 WHERE id=7");
-            try (var rows = db.createStatement().executeQuery(sql)) {
-                int count = 0;
-                while (rows.next()) count++;
-                assertEquals(2, count);
+            try (var rows = db.createStatement().executeQuery(lock)) {
+                assertTrue(rows.next()); assertEquals(1, rows.getLong("id"));
+                assertFalse(rows.next());
+            }
+            String defer = String.join(" ", XianyuGoodsOrderMapper.class.getMethod("deferForAccountRecovery",
+                    Long.class, String.class).getAnnotation(Update.class).value())
+                    .replace("#{id}", "1").replace("#{workerId}", "'active'");
+            var stmt = db.createStatement();
+            stmt.execute("UPDATE xianyu_goods_order SET delivery_status='PROCESSING',lease_owner='active',"
+                    + "lease_expire_time=DATEADD('MINUTE',5,CURRENT_TIMESTAMP),last_error_code='EXTERNAL_SEND_STARTED' WHERE id=1");
+            assertEquals(0, stmt.executeUpdate(defer));
+            stmt.execute("UPDATE xianyu_goods_order SET last_error_code=NULL WHERE id=1");
+            assertEquals(0, stmt.executeUpdate(defer.replace("'active'", "'stale'")));
+            assertEquals(1, stmt.executeUpdate(defer));
+            assertEquals(0, stmt.executeUpdate(defer));
+            try (var rows = stmt.executeQuery(lock)) {
+                assertTrue(rows.next());
+                assertEquals("RETRY_WAIT", rows.getString("delivery_status"));
+                assertEquals("ACCOUNT_RECOVERY_PENDING", rows.getString("last_error_code"));
+                assertEquals(2, rows.getInt("attempt_count"));
             }
         }
     }

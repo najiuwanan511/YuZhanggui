@@ -303,13 +303,21 @@ public interface XianyuGoodsOrderMapper {
             "AND trade_status IN ('PENDING_PAYMENT','REFUNDING','REFUNDED','CLOSED','SHIPPED','COMPLETED')")
     int skipNonDeliverableTasks();
 
-    @Select("SELECT * FROM xianyu_goods_order WHERE " +
-            "((delivery_status IN ('PENDING', 'RETRY_WAIT') AND (next_retry_time IS NULL OR next_retry_time <= NOW(3))) " +
+    String ACTIVE_DELIVERY_ACCOUNT = "EXISTS (SELECT 1 FROM xianyu_account a " +
+            "WHERE a.id = xianyu_goods_order.xianyu_account_id AND a.status = 1) ";
+    String DUE_DELIVERY = "((delivery_status IN ('PENDING', 'RETRY_WAIT') AND (next_retry_time IS NULL OR next_retry_time <= NOW(3))) " +
             "OR (delivery_status = 'PROCESSING' AND lease_expire_time < NOW(3))) " +
-            "AND EXISTS (SELECT 1 FROM xianyu_account a WHERE a.id = xianyu_goods_order.xianyu_account_id AND a.status = 1) " +
-            "AND COALESCE(trade_status, '') NOT IN ('PENDING_PAYMENT','REFUNDING','REFUNDED','CLOSED','SHIPPED','COMPLETED') " +
-            "ORDER BY create_time ASC LIMIT #{limit} FOR UPDATE")
-    List<XianyuGoodsOrder> lockDueTasks(@Param("limit") int limit);
+            "AND COALESCE(last_error_code, '') <> 'EXTERNAL_SEND_STARTED' " +
+            "AND COALESCE(state, 0) <> 1 AND " + ACTIVE_DELIVERY_ACCOUNT +
+            "AND COALESCE(trade_status, '') NOT IN ('PENDING_PAYMENT','REFUNDING','REFUNDED','CLOSED','SHIPPED','COMPLETED') ";
+
+    @Select("SELECT xianyu_account_id FROM xianyu_goods_order WHERE " + DUE_DELIVERY +
+            "GROUP BY xianyu_account_id ORDER BY MIN(create_time), xianyu_account_id")
+    List<Long> findDueDeliveryAccounts();
+
+    @Select("SELECT * FROM xianyu_goods_order WHERE xianyu_account_id = #{accountId} AND " +
+            DUE_DELIVERY + "ORDER BY create_time, id LIMIT 1 FOR UPDATE")
+    XianyuGoodsOrder lockDueTask(@Param("accountId") Long accountId);
 
     @Update("<script>UPDATE xianyu_goods_order SET delivery_status = 'PROCESSING', lease_owner = #{workerId}, " +
             "lease_expire_time = DATE_ADD(NOW(3), INTERVAL #{leaseSeconds} SECOND), attempt_count = attempt_count + 1 " +
@@ -364,6 +372,18 @@ public interface XianyuGoodsOrderMapper {
     int deferBuyerVerificationRecoveryTask(@Param("id") Long id, @Param("workerId") String workerId,
                                           @Param("reason") String reason);
 
+    // Resume when account status becomes 1; a pre-send pause is not a failed attempt.
+    @Update("UPDATE xianyu_goods_order SET state = 0, delivery_status = 'RETRY_WAIT', " +
+            "attempt_count = GREATEST(COALESCE(attempt_count, 1) - 1, 0), " +
+            "next_retry_time = NULL, lease_owner = NULL, lease_expire_time = NULL, " +
+            "last_error_code = 'ACCOUNT_RECOVERY_PENDING', last_error_message = '等待账号恢复后重新核验，未发送', " +
+            "fail_reason = '等待账号恢复后重新核验，未发送' " +
+            "WHERE id = #{id} AND delivery_status = 'PROCESSING' AND lease_owner = #{workerId} " +
+            "AND lease_expire_time > NOW(3) AND COALESCE(last_error_code, '') <> 'EXTERNAL_SEND_STARTED' " +
+            "AND COALESCE(state, 0) <> 1 AND COALESCE(content, '') = '' AND COALESCE(delivered_quantity, 0) = 0 " +
+            "AND COALESCE(confirm_state, 0) = 0 AND COALESCE(delivery_channel, '') <> 'PICKUP'")
+    int deferForAccountRecovery(@Param("id") Long id, @Param("workerId") String workerId);
+
     // Only an unclaimed, unsent task may be brought forward. Historical records never qualify.
     String WAITING_FOR_VERIFICATION = "xianyu_account_id = #{accountId} AND state = 0 " +
             "AND delivery_status = 'RETRY_WAIT' AND last_error_code = 'BUYER_VERIFICATION_PENDING' " +
@@ -413,6 +433,7 @@ public interface XianyuGoodsOrderMapper {
             "last_error_message = '外部发送已开始，进程中断时禁止自动重试' " +
             "WHERE id = #{id} AND delivery_status = 'PROCESSING' AND lease_owner = #{workerId} " +
             "AND lease_expire_time > NOW(3) " +
+            "AND " + ACTIVE_DELIVERY_ACCOUNT +
             "AND COALESCE(confirm_state, 0) = 0 AND COALESCE(delivery_channel, '') <> 'PICKUP' " +
             "AND COALESCE(trade_status, '') NOT IN ('PENDING_PAYMENT','REFUNDING','REFUNDED','CLOSED','SHIPPED','COMPLETED')")
     int markExternalAttemptStarted(@Param("id") Long id, @Param("workerId") String workerId);
@@ -425,6 +446,7 @@ public interface XianyuGoodsOrderMapper {
             "lease_owner = NULL, lease_expire_time = NULL, last_error_code = 'ACCOUNT_DISABLED', " +
             "last_error_message = '账号已禁用，自动发货已暂停' " +
             "WHERE xianyu_account_id = #{accountId} AND state <> 1 " +
+            "AND COALESCE(last_error_code, '') <> 'EXTERNAL_SEND_STARTED' " +
             "AND delivery_status IN ('PENDING', 'RETRY_WAIT', 'PROCESSING')")
     int pauseTasksByAccount(@Param("accountId") Long accountId);
 

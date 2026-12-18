@@ -77,7 +77,7 @@ class ItemDetailAccountIsolationTest {
         assertFalse(service.isSyncing(1L));
         assertTrue(service.isSyncing(2L));
         assertTrue(service.getProgress(b).getIsRunning());
-        verify(webSocketTokenService).pauseForVerification(eq(1L), anyString(), anyString());
-        verify(webSocketTokenService, never()).pauseForVerification(eq(2L), any(), anyString());
+        verify(webSocketTokenService).pauseForItemDetailVerification(eq(1L), anyString());
+        verify(webSocketTokenService, never()).pauseForItemDetailVerification(eq(2L), any());
     }
 }

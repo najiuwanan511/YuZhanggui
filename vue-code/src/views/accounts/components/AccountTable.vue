@@ -116,6 +116,10 @@ const getDisplayStatus = (account: Account) => {
   if (account.status === 1 && account.websocketConnected === false) {
     return { text: '连接断开', type: 'warning' }
   }
+  if (account.status === 1 && account.websocketConnected === true) {
+    return { text: '消息在线', type: 'success' }
+  }
+  if (account.status === 1) return { text: '待确认连接', type: 'warning' }
   return getAccountStatusText(account.status)
 }
 
@@ -154,9 +158,9 @@ const getStatusRing = (account: Account) => {
 
 const getStatusDescription = (account: Account) => {
   if (account.status === 1 && account.websocketConnected === false) return '账号已启用 · WebSocket 当前未连接'
-  if (account.status === 1) return '账号已启用 · 当前状态正常'
+  if (account.status === 1) return '发货情况请查看订单核验结果'
   if (account.status === 0) return '账号已禁用 · 连接与自动化已暂停'
-  if (account.status === -2) return '账号已启用 · 等待完成平台验证'
+  if (account.status === -2) return '发货暂停 · 请在账号详情完成验证'
   if (account.status === -1) return '账号已启用 · 请检查连接状态'
   return '账号已启用 · 请检查当前状态'
 }

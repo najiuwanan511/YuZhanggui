@@ -135,14 +135,9 @@ public class WebSocketMessageRouter {
      * "200.0" 会抛出 NumberFormatException，若再被静默吞掉，发送方就会每次都白等到超时，
      * 表现为客服消息"发出去很慢"。</p>
      */
-    private int parseCodeValue(Object code) {
-        if (code instanceof Number) {
-            return ((Number) code).intValue();
-        }
+    static int parseCodeValue(Object code) {
         String raw = String.valueOf(code).trim();
-        if (raw.endsWith(".0")) {
-            raw = raw.substring(0, raw.length() - 2);
-        }
+        if (raw.endsWith(".0")) raw = raw.substring(0, raw.length() - 2);
         return Integer.parseInt(raw);
     }
 

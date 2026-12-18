@@ -109,7 +109,7 @@ class AutoDeliveryServiceImplTest {
         config.setAutoDeliveryImageUrl("https://img.example.test/portrait.jpg");
         when(dimensionService.resolve(config.getAutoDeliveryImageUrl()))
                 .thenReturn(new ImageDimensionService.ImageDimensions(720, 1280));
-        when(webSocketService.sendImageMessage(
+        when(webSocketService.sendDeliveryImage(
                 7L, "cid-1", "buyer-42", config.getAutoDeliveryImageUrl(), 720, 1280)).thenReturn(true);
 
         AutoDeliveryServiceImpl service = new AutoDeliveryServiceImpl();
@@ -121,7 +121,7 @@ class AutoDeliveryServiceImplTest {
         ReflectionTestUtils.invokeMethod(service, "sendDeliveryImages",
                 7L, "goods-1", "cid-1", "buyer-42", config, false);
 
-        verify(webSocketService).sendImageMessage(
+        verify(webSocketService).sendDeliveryImage(
                 7L, "cid-1", "buyer-42", config.getAutoDeliveryImageUrl(), 720, 1280);
     }
 

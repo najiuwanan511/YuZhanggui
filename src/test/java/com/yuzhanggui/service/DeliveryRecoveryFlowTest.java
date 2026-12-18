@@ -30,7 +30,7 @@ import static org.springframework.test.util.ReflectionTestUtils.setField;
 
 /** Real event, queue, discovery, verification and delivery services; no live accounts or sends. */
 class DeliveryRecoveryFlowTest {
-    enum Recovery { SCHEDULED, REQUESTED, STILL_EXPIRED, WRONG_BUYER, REFUND }
+    enum Recovery { SCHEDULED, REQUESTED, STILL_EXPIRED, WRONG_BUYER, REFUND, MISSING_RECEIPT, ACCOUNT_PAUSED }
 
     @ParameterizedTest
     @EnumSource(Recovery.class)
@@ -58,7 +58,8 @@ class DeliveryRecoveryFlowTest {
         when(accounts.selectById(7L)).thenReturn(seller);
         when(accounts.selectList(any())).thenReturn(List.of(seller));
         when(socket.isConnected(7L)).thenReturn(true);
-        when(socket.sendMessage(7L, "chat", "buyer", "test-card")).thenReturn(true);
+        when(socket.sendDeliveryMessage(7L, "chat", "buyer", "test-card"))
+                .thenReturn(recovery != Recovery.MISSING_RECEIPT);
 
         var record = new AtomicReference<XianyuGoodsOrder>();
         when(orders.insert(any())).thenAnswer(call -> {
@@ -69,14 +70,30 @@ class DeliveryRecoveryFlowTest {
         });
         when(orders.selectByAccountIdAndOrderId(7L, "9923")).thenAnswer(call -> record.get());
         when(orders.selectById(40L)).thenAnswer(call -> record.get());
-        when(orders.lockDueTasks(anyInt())).thenAnswer(call ->
-                "PENDING".equals(record.get().getDeliveryStatus()) ? List.of(record.get()) : List.of());
+        when(orders.findDueDeliveryAccounts()).thenAnswer(call ->
+                "PENDING".equals(record.get().getDeliveryStatus()) ? List.of(7L) : List.of());
+        when(orders.lockDueTask(7L)).thenAnswer(call -> record.get());
         when(orders.claimTasks(eq(List.of(40L)), anyString(), anyInt())).thenAnswer(call -> {
             record.get().setLeaseOwner(call.getArgument(1));
             return 1;
         });
         when(orders.countActiveLease(eq(40L), anyString())).thenReturn(1);
-        when(orders.markExternalAttemptStarted(eq(40L), anyString())).thenReturn(1);
+        when(orders.markExternalAttemptStarted(eq(40L), anyString())).thenAnswer(call -> {
+            if (recovery == Recovery.ACCOUNT_PAUSED) {
+                seller.setStatus(-2);
+                return 0;
+            }
+            record.get().setLastErrorCode("EXTERNAL_SEND_STARTED");
+            return 1;
+        });
+        when(orders.markTaskReviewRequired(eq(40L), anyString(), anyString())).thenAnswer(call -> {
+            record.get().setDeliveryStatus("REVIEW_REQUIRED");
+            return 1;
+        });
+        when(orders.deferForAccountRecovery(eq(40L), anyString())).thenAnswer(call -> {
+            record.get().setDeliveryStatus("RETRY_WAIT");
+            return 1;
+        });
         when(orders.updateLeasedDeliveryResult(eq(40L), anyString(), anyInt(), any(), any())).thenAnswer(call -> {
             record.get().setState(call.getArgument(2));
             record.get().setContent(call.getArgument(3));
@@ -140,6 +157,7 @@ class DeliveryRecoveryFlowTest {
         setField(delivery, "deliveryStrategyResolver", resolver);
         setField(delivery, "messageTemplateRenderer", new DeliveryMessageTemplateRenderer());
         setField(delivery, "sentMessageSaveService", mock(SentMessageSaveService.class));
+        setField(delivery, "emailNotifyService", mock(EmailNotifyService.class));
 
         var listener = new ChatMessageEventAutoDeliveryListener();
         setField(listener, "orderMapper", orders);
@@ -180,13 +198,25 @@ class DeliveryRecoveryFlowTest {
         scheduler.dispatchDueTasks();
         scheduler.dispatchDueTasks();
         verify(details, times(2)).lookup(7L, "item", "9923");
-        if (recovery == Recovery.SCHEDULED || recovery == Recovery.REQUESTED) {
+        if (recovery == Recovery.MISSING_RECEIPT) {
+            assertEquals("REVIEW_REQUIRED", record.get().getDeliveryStatus());
+            verify(socket, times(1)).sendDeliveryMessage(7L, "chat", "buyer", "test-card");
+            verify(cards).markReservationReviewRequired("9923");
+            verifyNoMoreInteractions(cards);
+            verify(orders, never()).completeTask(anyLong(), anyString());
+        } else if (recovery == Recovery.ACCOUNT_PAUSED) {
+            assertEquals("RETRY_WAIT", record.get().getDeliveryStatus());
+            verify(cards).releaseReservation("9923");
+            verifyNoMoreInteractions(cards);
+            verify(orders).deferForAccountRecovery(eq(40L), anyString());
+            verify(socket, never()).sendDeliveryMessage(anyLong(), anyString(), anyString(), anyString());
+        } else if (recovery == Recovery.SCHEDULED || recovery == Recovery.REQUESTED) {
             assertEquals("COMPLETED", record.get().getDeliveryStatus());
-            verify(socket).sendMessage(7L, "chat", "buyer", "test-card");
+            verify(socket).sendDeliveryMessage(7L, "chat", "buyer", "test-card");
             verify(cards).commitReservation("9923", "9923", 7L, "item", "buyer", null);
         } else {
             verifyNoInteractions(resolver, cards);
-            verify(socket, never()).sendMessage(anyLong(), anyString(), anyString(), anyString());
+            verify(socket, never()).sendDeliveryMessage(anyLong(), anyString(), anyString(), anyString());
             if (recovery == Recovery.REFUND) verify(orders).markTaskReviewRequired(eq(40L), anyString(), anyString());
             else assertEquals("RETRY_WAIT", record.get().getDeliveryStatus());
         }

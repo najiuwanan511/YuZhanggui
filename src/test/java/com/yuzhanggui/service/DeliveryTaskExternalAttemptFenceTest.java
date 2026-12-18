@@ -47,6 +47,7 @@ class DeliveryTaskExternalAttemptFenceTest {
         ReflectionTestUtils.setField(scheduler, "leaseSeconds", 120);
 
         XianyuGoodsOrder task = new XianyuGoodsOrder();
+        task.setLeaseOwner("fixture-lease");
         task.setId(23L);
         task.setXianyuAccountId(7L);
         task.setXyGoodsId("goods-1");
@@ -77,7 +78,7 @@ class DeliveryTaskExternalAttemptFenceTest {
 
         ReflectionTestUtils.invokeMethod(scheduler, "executeTask", task);
 
-        String workerId = (String) ReflectionTestUtils.getField(scheduler, "workerId");
+        String workerId = "fixture-lease";
         verify(deliveryTaskService, times(2)).beginExternalAttempt(23L, workerId);
         verify(deliveryTaskService).complete(23L, workerId);
         verify(renewal).cancel(false);

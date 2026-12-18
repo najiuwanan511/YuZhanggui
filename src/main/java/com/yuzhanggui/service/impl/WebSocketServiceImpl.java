@@ -1113,6 +1113,20 @@ public class WebSocketServiceImpl implements WebSocketService {
     }
 
     @Override
+    public boolean sendDeliveryMessage(Long accountId, String cid, String toId, String text) {
+        XianyuWebSocketClient client = webSocketClients.get(accountId);
+        return client != null && client.isConnected()
+                && client.sendMessageWithResult(cid, toId, text, DEFAULT_ACK_TIMEOUT_SECONDS, true);
+    }
+
+    @Override
+    public boolean sendDeliveryImage(Long accountId, String cid, String toId, String imageUrl, int width, int height) {
+        XianyuWebSocketClient client = webSocketClients.get(accountId);
+        return client != null && client.isConnected()
+                && client.sendImageMessageWithResult(cid, toId, imageUrl, width, height, DEFAULT_ACK_TIMEOUT_SECONDS, true);
+    }
+
+    @Override
     public boolean sendMessage(Long accountId, String cid, String toId, String text) {
         // 仅写入本地 Socket 不代表送达，所有业务发送统一等待平台回执。
         return sendMessageWithResult(accountId, cid, toId, text);

@@ -795,7 +795,16 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
     public void pauseForVerification(Long accountId, String captchaUrl, String reason) {
         if (accountId == null) return;
         rememberCaptchaRequirement(accountId, captchaUrl,
-                reason == null || reason.isBlank() ? "平台要求安全验证" : reason);
+                reason == null || reason.isBlank() ? "平台要求安全验证" : reason, PLATFORM_API);
+    }
+
+    @Override
+    @org.springframework.transaction.annotation.Transactional(
+            propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    public void pauseForItemDetailVerification(Long accountId, String captchaUrl) {
+        if (accountId != null) {
+            rememberCaptchaRequirement(accountId, captchaUrl, "商品详情接口要求安全验证", ITEM_DETAIL);
+        }
     }
 
     @Override
@@ -977,6 +986,11 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
     }
 
     private void rememberCaptchaRequirement(Long accountId, String captchaUrl, String reason) {
+        rememberCaptchaRequirement(accountId, captchaUrl, reason, TOKEN_REFRESH);
+    }
+
+    private void rememberCaptchaRequirement(Long accountId, String captchaUrl, String reason,
+                                            ConnectionIncidents.Stage stage) {
         String storedUrl = normalizeCaptchaUrl(captchaUrl);
         String previous = pendingCaptchaAccounts.putIfAbsent(accountId, storedUrl);
         if (previous == null && captchaDiagnostics != null) captchaDiagnostics.required(accountId);
@@ -984,9 +998,14 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
             pendingCaptchaAccounts.put(accountId, storedUrl);
         }
         captchaTimestamps.put(accountId, System.currentTimeMillis());
-        if (previous == null) connectionIncidents.record(accountId, TOKEN_REFRESH, VERIFICATION_REQUIRED);
+        if (previous == null) connectionIncidents.record(accountId, stage, VERIFICATION_REQUIRED);
+        String source = switch (stage) {
+            case ITEM_DETAIL -> "商品详情同步";
+            case PLATFORM_API -> "平台业务接口";
+            default -> "消息 Token 获取";
+        };
         updateRenewalStatus(accountId, "VERIFICATION_REQUIRED",
-                "平台要求安全验证；已停止自动刷新与重连", null);
+                source + "需要安全验证；已停止自动刷新与重连", null);
         boolean accountEnteredCaptchaState = updateAccountStatusToCaptchaRequired(accountId);
         boolean newVerificationEpisode = previous == null && accountEnteredCaptchaState;
 
@@ -1000,7 +1019,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
             operationLogService.log(accountId,
                     com.yuzhanggui.constants.OperationConstants.Type.REFRESH,
                     com.yuzhanggui.constants.OperationConstants.Module.TOKEN,
-                    "WebSocket Token需要安全验证，自动请求已暂停",
+                    source + "需要安全验证，自动请求已暂停",
                     com.yuzhanggui.constants.OperationConstants.Status.PARTIAL,
                     com.yuzhanggui.constants.OperationConstants.TargetType.TOKEN,
                     String.valueOf(accountId), null, null, reason, null);

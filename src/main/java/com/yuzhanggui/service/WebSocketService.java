@@ -64,6 +64,10 @@ public interface WebSocketService {
      * @return 是否成功
      */
     boolean sendMessage(Long accountId, String cid, String toId, String text);
+
+    /** Delivery requires a matching positive receipt. False is not permission to resend. */
+    boolean sendDeliveryMessage(Long accountId, String cid, String toId, String text);
+    boolean sendDeliveryImage(Long accountId, String cid, String toId, String imageUrl, int width, int height);
     
     /**
      * 发送消息并等待服务端响应结果

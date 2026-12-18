@@ -127,18 +127,18 @@ public class ProductMaterialServiceImpl implements ProductMaterialService {
         XianyuGoodsInfo source = requireOwnedGoods(accountId, goodsId);
         List<XianyuGoodsSku> skus = goodsSkuService.listByAccountIdAndXyGoodsId(accountId, goodsId);
 
-        boolean cacheIncomplete = !StringUtils.hasText(source.getDetailInfo())
-                || !StringUtils.hasText(source.getInfoPic())
-                || (source.getSkuCount() != null && source.getSkuCount() > 1 && skus.size() < 2);
-        if (!Boolean.FALSE.equals(request.getRefreshDetail()) || cacheIncomplete) {
+        // Missing local data must not silently turn a library operation into a platform request.
+        if (Boolean.TRUE.equals(request.getRefreshDetail())) {
             SyncSingleItemRespDTO syncResult = itemDetailSyncService.syncSingleItem(accountId, goodsId);
+            if (syncResult == null || !syncResult.isSuccess()) {
+                throw new BusinessException(409, syncResult != null && StringUtils.hasText(syncResult.getMessage())
+                        ? syncResult.getMessage() : "商品详情同步失败，未覆盖原素材");
+            }
             source = requireOwnedGoods(accountId, goodsId);
             skus = goodsSkuService.listByAccountIdAndXyGoodsId(accountId, goodsId);
-            boolean multiSkuMissing = source.getSkuCount() != null && source.getSkuCount() > 1 && skus.size() < 2;
-            if (syncResult != null && !syncResult.isSuccess() && multiSkuMissing) {
-                throw new BusinessException(409, StringUtils.hasText(syncResult.getMessage())
-                        ? syncResult.getMessage() : "多规格信息同步失败，请更新账号凭证后重试");
-            }
+        }
+        if (source.getSkuCount() != null && source.getSkuCount() > 1 && skus.size() < source.getSkuCount()) {
+            throw new BusinessException(409, "本地规格不完整，未覆盖原素材。请在商品配置中确认并同步规格后再导入。");
         }
 
         ProductMaterialSaveReqDTO material = new ProductMaterialSaveReqDTO();
@@ -153,7 +153,10 @@ public class ProductMaterialServiceImpl implements ProductMaterialService {
         if (!StringUtils.hasText(title)) throw new BusinessException(409, "来源商品没有可用标题，请先同步商品");
         material.setMaterialName(existing == null ? limited(title + "（已上架商品）", 120) : existing.getMaterialName());
         material.setTitle(title);
-        material.setDescription(limited(StringUtils.hasText(source.getDetailInfo()) ? source.getDetailInfo().trim() : title, 5000));
+        String fallbackDescription = existing != null && StringUtils.hasText(existing.getDescription())
+                ? existing.getDescription() : title;
+        material.setDescription(limited(StringUtils.hasText(source.getDetailInfo())
+                ? source.getDetailInfo().trim() : fallbackDescription, 5000));
         BigDecimal sourcePrice = parsePrice(source.getSoldPrice());
         material.setPrice(sourcePrice);
         material.setOriginalPrice(existing == null ? null : existing.getOriginalPrice());
@@ -163,6 +166,9 @@ public class ProductMaterialServiceImpl implements ProductMaterialService {
         material.setImages(extractImages(source));
 
         List<ProductPublishReqDTO.SkuSpec> importedSkus = buildSkuSpecs(skus, sourcePrice);
+        if (existing != null && StringUtils.hasText(existing.getSkuSpecsJson()) && importedSkus.size() < 2) {
+            throw new BusinessException(409, "本地缺少多规格信息，未覆盖原素材。请先核对商品规格。");
+        }
         if (importedSkus.size() >= 2) {
             material.setSkuPropertyName(resolveSkuPropertyName(accountId, goodsId, skus));
             material.setSkuSpecs(importedSkus);

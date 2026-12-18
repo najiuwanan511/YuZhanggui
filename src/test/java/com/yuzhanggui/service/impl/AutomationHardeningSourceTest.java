@@ -48,13 +48,14 @@ class AutomationHardeningSourceTest {
     }
 
     @Test
-    void textMessageAcknowledgementTimeoutContinuesDeliveryWorkflow() throws Exception {
+    void deliveryUsesReceiptAwareMethodsRatherThanBestEffortChat() throws Exception {
         String source = Files.readString(Path.of(
-                "src/main/java/com/yuzhanggui/websocket/XianyuWebSocketClient.java"));
+                "src/main/java/com/yuzhanggui/service/impl/AutoDeliveryServiceImpl.java"));
 
-        assertTrue(source.contains("消息已提交至平台，按已发送处理"));
-        assertTrue(source.contains("图片已提交至平台，按已发送处理"));
-        assertEquals(2, occurrences(source, "按已发送处理"));
+        assertTrue(source.contains("webSocketService.sendDeliveryMessage("));
+        assertTrue(source.contains("webSocketService.sendDeliveryImage("));
+        assertFalse(source.contains("webSocketService.sendMessage("));
+        assertFalse(source.contains("webSocketService.sendImageMessage("));
     }
 
     @Test
@@ -117,15 +118,5 @@ class AutomationHardeningSourceTest {
         assertTrue(migration.contains("SHA2(CONCAT("));
         assertTrue(migration.contains("COALESCE(NULLIF(target.buyer_user_id, ''), NULLIF(target.s_id, ''))"));
         assertTrue(migration.contains("state IN (0, 1, 2, 3)"));
-    }
-
-    private int occurrences(String text, String needle) {
-        int count = 0;
-        int index = 0;
-        while ((index = text.indexOf(needle, index)) >= 0) {
-            count++;
-            index += needle.length();
-        }
-        return count;
     }
 }

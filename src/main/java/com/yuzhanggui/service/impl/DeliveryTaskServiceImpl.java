@@ -75,23 +75,24 @@ public class DeliveryTaskServiceImpl implements DeliveryTaskService {
 
     @Override
     @Transactional
-    public List<XianyuGoodsOrder> claimDueTasks(String workerId, int limit) {
-        int batchSize = Math.max(1, Math.min(limit, 100));
+    public List<Long> findDueDeliveryAccounts() {
         orderMapper.markExpiredExternalAttemptsForReview();
         orderMapper.skipNonDeliverableTasks();
-        List<XianyuGoodsOrder> tasks = orderMapper.lockDueTasks(batchSize);
-        if (tasks.isEmpty()) {
-            return tasks;
-        }
-        List<Long> taskIds = tasks.stream().map(XianyuGoodsOrder::getId).toList();
-        if (orderMapper.claimTasks(taskIds, workerId, leaseSeconds) != taskIds.size()) {
+        return orderMapper.findDueDeliveryAccounts();
+    }
+
+    @Override
+    @Transactional
+    public XianyuGoodsOrder claimDueTask(Long accountId, String workerId) {
+        XianyuGoodsOrder task = orderMapper.lockDueTask(accountId);
+        if (task == null) return null;
+        if (orderMapper.claimTasks(List.of(task.getId()), workerId, leaseSeconds) != 1) {
             throw new IllegalStateException("订单任务租约领取冲突");
         }
-        tasks.forEach(task -> {
-            task.setDeliveryStatus(DeliveryStatus.PROCESSING.name());
-            task.setAttemptCount((task.getAttemptCount() != null ? task.getAttemptCount() : 0) + 1);
-        });
-        return tasks;
+        task.setLeaseOwner(workerId);
+        task.setDeliveryStatus(DeliveryStatus.PROCESSING.name());
+        task.setAttemptCount((task.getAttemptCount() != null ? task.getAttemptCount() : 0) + 1);
+        return task;
     }
 
     @Override
@@ -121,6 +122,8 @@ public class DeliveryTaskServiceImpl implements DeliveryTaskService {
         if (orderMapper.retryOrFailTask(taskId, status, nextRetryTime, safeMessage, workerId) == 0) {
             log.warn("任务租约已失效，忽略重试操作: taskId={}", taskId);
         } else if (exhausted) {
+            log.warn("delivery_result accountId={} taskId={} status=FAILED attempts={}",
+                    task.getXianyuAccountId(), taskId, attempts);
             notifyException(task, "自动发货", safeMessage);
             if (automationRiskGuardService != null) {
                 automationRiskGuardService.recordFailure(task.getXianyuAccountId(), "自动发货", safeMessage);
@@ -165,6 +168,8 @@ public class DeliveryTaskServiceImpl implements DeliveryTaskService {
         } else {
             XianyuGoodsOrder task = orderMapper.selectById(taskId);
             if (task != null) {
+                log.warn("delivery_result accountId={} taskId={} status=REVIEW_REQUIRED",
+                        task.getXianyuAccountId(), taskId);
                 notifyException(task, "自动发货需人工核对", safeMessage);
             }
         }

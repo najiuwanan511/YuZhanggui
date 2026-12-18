@@ -16,7 +16,8 @@ import org.springframework.stereotype.Component;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.ConcurrentHashMap;
@@ -42,8 +43,8 @@ public class DeliveryTaskScheduler {
     private final TaskScheduler taskScheduler;
     private final AutomationScheduleService automationScheduleService;
     private final BuyerBlacklistService blacklistService;
-    private final String workerId = buildWorkerId();
-    private final AtomicBoolean discoveringOrders = new AtomicBoolean(false);
+    private final Set<Long> discoveringOrders = ConcurrentHashMap.newKeySet();
+    private final Set<Long> deliveringOrders = ConcurrentHashMap.newKeySet();
     private final Map<Long, Long> lastStatusReconcileAt = new ConcurrentHashMap<>();
 
     /** Buyer receipt/refund changes do not always arrive as chat events, so keep a low-frequency reconciliation. */
@@ -69,7 +70,7 @@ public class DeliveryTaskScheduler {
                                  OrderService orderService,
                                  PendingOrderPollService pendingOrderPollService,
                                  WebSocketService webSocketService,
-                                 @Qualifier("taskExecutor") Executor taskExecutor,
+                                 @Qualifier("deliveryExecutor") Executor taskExecutor,
                                  @Qualifier("taskScheduler") TaskScheduler taskScheduler,
                                  AutomationScheduleService automationScheduleService,
                                  BuyerBlacklistService blacklistService) {
@@ -93,56 +94,75 @@ public class DeliveryTaskScheduler {
         if (!automationScheduleService.tryAcquire(AutomationScheduleService.DELIVERY_DISPATCH)) {
             return;
         }
-        deliveryTaskService.claimDueTasks(workerId, claimBatchSize)
-                .forEach(task -> taskExecutor.execute(() -> executeTask(task)));
+        int remaining = Math.max(1, Math.min(claimBatchSize, 100));
+        for (Long accountId : deliveryTaskService.findDueDeliveryAccounts()) {
+            if (submitOnce(deliveringOrders, accountId, () -> {
+                // No lease or attempt is consumed while the account is waiting for an executor.
+                var task = deliveryTaskService.claimDueTask(accountId, UUID.randomUUID().toString());
+                if (task != null) executeTask(task);
+            }) && --remaining == 0) break;
+        }
+    }
+
+    private boolean submitOnce(Set<Long> running, Long accountId, Runnable action) {
+        if (accountId == null || !running.add(accountId)) return false;
+        try {
+            taskExecutor.execute(() -> {
+                try {
+                    if (onlineUpdateMaintenanceService == null || !onlineUpdateMaintenanceService.isActive()) {
+                        action.run();
+                    }
+                } catch (Exception e) {
+                    log.warn("【账号{}】订单后台任务异常: type={}", accountId, e.getClass().getSimpleName());
+                } finally {
+                    running.remove(accountId);
+                }
+            });
+            return true;
+        } catch (RejectedExecutionException e) {
+            running.remove(accountId);
+            log.warn("【账号{}】订单线程池忙，等待下次调度", accountId);
+            return false;
+        }
     }
 
     @Scheduled(fixedDelay = 1000, initialDelay = 60000)
     public void discoverOrdersFromApi() {
         if (onlineUpdateMaintenanceService != null && onlineUpdateMaintenanceService.isActive()) return;
-        if (!automationScheduleService.tryAcquire(AutomationScheduleService.ORDER_DISCOVERY)
-                || !discoveringOrders.compareAndSet(false, true)) {
-            return;
-        }
-        taskExecutor.execute(() -> {
-            try {
-                discoverOrders();
-            } finally {
-                discoveringOrders.set(false);
-            }
-        });
+        if (automationScheduleService.tryAcquire(AutomationScheduleService.ORDER_DISCOVERY)) discoverOrders();
     }
 
     private void discoverOrders() {
         List<XianyuAccount> accounts = accountMapper.selectList(new LambdaQueryWrapper<XianyuAccount>()
                 .eq(XianyuAccount::getStatus, 1));
-        if (accounts == null) {
-            return;
-        }
+        if (accounts == null) return;
         for (XianyuAccount account : accounts) {
-            if (automationRiskGuardService != null && automationRiskGuardService.isPaused(account.getId())) {
-                continue;
-            }
-            try {
-                boolean connected = webSocketService.isConnected(account.getId());
-                boolean waiting = orderMapper.hasWaitingVerification(account.getId());
-                if (!connected || waiting) {
-                    List<Map<String, Object>> pendingOrders = orderService.queryPendingOrders(account.getId());
-                    if (pendingOrders != null && !pendingOrders.isEmpty()) {
-                        // Online accounts already receive new orders via chat. Only wake existing tasks.
-                        if (!connected) pendingOrderPollService.syncOrdersToDb(account.getId(), pendingOrders);
-                        if (waiting) pendingOrderPollService.advanceWaitingVerifications(account.getId(), pendingOrders);
-                    }
-                }
+            Long accountId = account.getId();
+            submitOnce(discoveringOrders, accountId, () -> discoverAccount(accountId));
+        }
+    }
 
-                // Receipt/refund changes are reconciled independently of delivery recovery.
-                // This preserves automatic rating without repeatedly scanning order history.
-                if (shouldReconcileOrderStatus(account.getId())) {
-                    pendingOrderPollService.refreshRecentSoldOrderHistory(account.getId());
-                }
-            } catch (Exception e) {
-                log.warn("【账号{}】待发货订单发现失败: {}", account.getId(), e.getMessage());
+    private boolean active(Long accountId) {
+        XianyuAccount account = accountMapper.selectById(accountId);
+        return account != null && Integer.valueOf(1).equals(account.getStatus())
+                && (automationRiskGuardService == null || !automationRiskGuardService.isPaused(accountId));
+    }
+
+    private void discoverAccount(Long accountId) {
+        if (!active(accountId)) return;
+        boolean connected = webSocketService.isConnected(accountId);
+        boolean waiting = orderMapper.hasWaitingVerification(accountId);
+        if (!connected || waiting) {
+            List<Map<String, Object>> pendingOrders = orderService.queryPendingOrders(accountId);
+            if (!active(accountId)) return;
+            if (pendingOrders != null && !pendingOrders.isEmpty()) {
+                // Online accounts receive new orders via chat. Only wake existing tasks.
+                if (!connected) pendingOrderPollService.syncOrdersToDb(accountId, pendingOrders);
+                if (waiting) pendingOrderPollService.advanceWaitingVerifications(accountId, pendingOrders);
             }
+        }
+        if (active(accountId) && shouldReconcileOrderStatus(accountId)) {
+            pendingOrderPollService.refreshRecentSoldOrderHistory(accountId);
         }
     }
 
@@ -159,6 +179,8 @@ public class DeliveryTaskScheduler {
     }
 
     private void executeTask(XianyuGoodsOrder task) {
+        String workerId = task.getLeaseOwner();
+        if (workerId == null) throw new IllegalStateException("发货任务缺少租约");
         if (blacklistService.isBlacklisted(task.getXianyuAccountId(), task.getBuyerUserId())) {
             String reason = blacklistService.blockedMessage(task.getXianyuAccountId(), task.getBuyerUserId());
             orderMapper.blockClaimedTaskByBlacklist(task.getId(), workerId, reason);
@@ -167,6 +189,10 @@ public class DeliveryTaskScheduler {
             return;
         }
         XianyuAccount account = accountMapper.selectById(task.getXianyuAccountId());
+        if (waitingForAccount(account)) {
+            deferUntilRecovery(task, workerId);
+            return;
+        }
         if (account == null || !Integer.valueOf(1).equals(account.getStatus())) {
             deliveryTaskService.pauseClaimedTask(task.getId(), workerId);
             log.info("【账号{}】已禁用或不可用，跳过自动发货任务 taskId={}", task.getXianyuAccountId(), task.getId());
@@ -216,6 +242,9 @@ public class DeliveryTaskScheduler {
                 deliveryTaskService.markReviewRequired(task.getId(), workerId, result != null ? result.getFailReason() : null);
             } else if (result != null && Integer.valueOf(1).equals(result.getState())) {
                 deliveryTaskService.complete(task.getId(), workerId);
+            } else if (result != null && !"EXTERNAL_SEND_STARTED".equals(result.getLastErrorCode())
+                    && waitingForAccount(accountMapper.selectById(task.getXianyuAccountId()))) {
+                deferUntilRecovery(task, workerId);
             } else if (requiresBuyerVerification(result)) {
                 deliveryTaskService.deferBuyerVerification(task.getId(), workerId, result.getFailReason());
             } else {
@@ -227,6 +256,8 @@ public class DeliveryTaskScheduler {
             if (current != null && "EXTERNAL_SEND_STARTED".equals(current.getLastErrorCode())) {
                 deliveryTaskService.markReviewRequired(task.getId(), workerId,
                         "外部发送开始后本地状态提交失败，结果需要人工核对");
+            } else if (waitingForAccount(accountMapper.selectById(task.getXianyuAccountId()))) {
+                deferUntilRecovery(task, workerId);
             } else {
                 deliveryTaskService.retryOrFail(task.getId(), workerId, e.getMessage());
             }
@@ -246,9 +277,15 @@ public class DeliveryTaskScheduler {
                     || result.getFailReason().startsWith(AutoDeliveryServiceImpl.PRE_SEND_REVIEW_PREFIX)));
     }
 
-    private String buildWorkerId() {
-        String host = Optional.ofNullable(System.getenv("HOSTNAME"))
-                .orElse(Optional.ofNullable(System.getenv("COMPUTERNAME")).orElse("local"));
-        return host + "-" + UUID.randomUUID().toString().substring(0, 8);
+    private boolean waitingForAccount(XianyuAccount account) {
+        return account != null && (Integer.valueOf(-2).equals(account.getStatus())
+                || Integer.valueOf(-1).equals(account.getStatus()));
+    }
+
+    private void deferUntilRecovery(XianyuGoodsOrder task, String workerId) {
+        if (orderMapper.deferForAccountRecovery(task.getId(), workerId) == 1) {
+            log.info("delivery_wait accountId={} taskId={} reason=ACCOUNT_RECOVERY_PENDING",
+                    task.getXianyuAccountId(), task.getId());
+        }
     }
 }

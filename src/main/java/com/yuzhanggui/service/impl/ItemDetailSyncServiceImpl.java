@@ -189,8 +189,7 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
                 DetailSyncResult result = fetchAndSaveDetail(itemId, cookieStr, accountId);
                 // 即使此时任务已取消，已经收到的验证要求仍需执行账号暂停。
                 if (result.verificationRequired()) {
-                    webSocketTokenService.pauseForVerification(accountId, result.captchaUrl(),
-                            "商品详情接口要求安全验证");
+                    webSocketTokenService.pauseForItemDetailVerification(accountId, result.captchaUrl());
                 }
                 if (progress.cancelled) break;
 
@@ -428,8 +427,7 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
             return buildSingleSyncResult(true, false, "商品详情同步成功");
         }
         if (result.verificationRequired()) {
-            webSocketTokenService.pauseForVerification(accountId, result.captchaUrl(),
-                    "商品详情接口要求安全验证");
+            webSocketTokenService.pauseForItemDetailVerification(accountId, result.captchaUrl());
             return buildSingleSyncResult(false, true,
                     "闲鱼要求安全验证，商品基础信息已同步。请在闲鱼客户端确认账号状态后，在账号管理中使用“凭证更新”重新扫码，再重试商品详情同步。",
                     result.captchaUrl());

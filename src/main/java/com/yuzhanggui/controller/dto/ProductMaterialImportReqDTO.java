@@ -7,6 +7,6 @@ import lombok.Data;
 public class ProductMaterialImportReqDTO {
     private Long xianyuAccountId;
     private String xyGoodsId;
-    /** Refresh description and SKU information from Xianyu before importing. */
-    private Boolean refreshDetail = true;
+    /** Only an explicit online refresh may request platform detail. */
+    private Boolean refreshDetail = false;
 }

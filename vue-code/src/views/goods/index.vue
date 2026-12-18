@@ -88,10 +88,10 @@ const addToMaterials = async (item: GoodsItemWithConfig) => {
     const result = await importProductMaterialFromGoods({
       xianyuAccountId: item.item.xianyuAccountId,
       xyGoodsId: item.item.xyGoodId,
-      refreshDetail: true
+      refreshDetail: false
     })
     if (!result.data?.id) throw new Error(result.msg || '加入素材库失败')
-    toast.success('已加入素材库，请核对运费和类目属性后选择其他账号发布')
+    toast.success('已按本地商品资料导入，请核对描述、图片和规格后再发布')
     await router.push({ path: '/product-materials' })
   } catch (error: unknown) {
     const requestError = error as { message?: string; messageShown?: boolean }

@@ -112,6 +112,7 @@ class ProductMaterialServiceImplTest {
 
         ProductMaterialDTO material = service.importFromGoods(request);
 
+        org.mockito.Mockito.verifyNoInteractions(syncService);
         assertEquals(21L, material.getId());
         assertEquals(7L, material.getSourceAccountId());
         assertEquals("9988", material.getSourceGoodsId());
@@ -120,6 +121,25 @@ class ProductMaterialServiceImplTest {
         assertEquals(new BigDecimal("12.80"), material.getSkuSpecs().getFirst().getPrice());
         assertEquals(7, material.getQuantity());
         assertEquals(1, material.getImages().size());
+    }
+
+    @Test
+    void missingSpecsMustNotForceOnlineSyncOrOverwriteMaterial() {
+        var mapper = mock(XianyuProductMaterialMapper.class);
+        var goods = mock(GoodsInfoService.class);
+        var sync = mock(ItemDetailSyncService.class);
+        var source = new XianyuGoodsInfo();
+        source.setXianyuAccountId(7L);
+        source.setSkuCount(3);
+        when(goods.getByXyGoodId("9988")).thenReturn(source);
+        var service = new ProductMaterialServiceImpl(mapper, new ObjectMapper(), goods, mock(GoodsSkuService.class),
+                mock(GoodsSkuPropertyService.class), sync, mock(ImageDimensionService.class));
+        var request = new ProductMaterialImportReqDTO();
+        request.setXianyuAccountId(7L);
+        request.setXyGoodsId("9988");
+        request.setRefreshDetail(false);
+        assertThrows(BusinessException.class, () -> service.importFromGoods(request));
+        org.mockito.Mockito.verifyNoInteractions(sync, mapper);
     }
 
     @Test

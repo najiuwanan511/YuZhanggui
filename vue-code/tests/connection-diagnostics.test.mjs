@@ -104,3 +104,11 @@ test('keeps order verification independent from the message socket and hides fre
   assert.deepEqual(result.lastOrderLookup, { outcome: 'BUYER_MISMATCH', checkedAt: '1970-01-01T00:00:03.000Z' })
   assert.equal(JSON.stringify(result).includes('private'), false)
 })
+
+test('product detail verification is distinguished from a scheduled renewal', () => {
+  const result = connectionDiagnostic({
+    xianyuAccountId: 1, lastFailureStage: 'ITEM_DETAIL',
+    lastFailureReason: 'VERIFICATION_REQUIRED', lastFailureAt: 3000,
+  }, 4000, false)
+  assert.equal(result.lastFailure?.stage, 'ITEM_DETAIL')
+})

@@ -48,13 +48,14 @@ class DeliveryTaskSchedulerTest {
                 mock(OrderService.class), mock(PendingOrderPollService.class), mock(WebSocketService.class),
                 Runnable::run, timer, mock(AutomationScheduleService.class), mock(BuyerBlacklistService.class));
         ReflectionTestUtils.setField(scheduler, "leaseSeconds", 120);
-        String workerId = (String) ReflectionTestUtils.getField(scheduler, "workerId");
+        String workerId = "fixture-lease";
 
         XianyuAccount account = new XianyuAccount();
         account.setStatus(1);
         when(accounts.selectById(accountId)).thenReturn(account);
         doReturn(renewal).when(timer).scheduleAtFixedRate(any(Runnable.class), any(Duration.class));
         XianyuGoodsOrder task = new XianyuGoodsOrder();
+        task.setLeaseOwner("fixture-lease");
         task.setId(taskId);
         task.setXianyuAccountId(accountId);
         task.setOrderId("order-timeout");
@@ -125,6 +126,7 @@ class DeliveryTaskSchedulerTest {
         ReflectionTestUtils.setField(scheduler, "leaseSeconds", 120);
 
         XianyuGoodsOrder task = new XianyuGoodsOrder();
+        task.setLeaseOwner("fixture-lease");
         task.setId(21L);
         task.setXianyuAccountId(7L);
         task.setXyGoodsId("goods-1");
@@ -147,7 +149,7 @@ class DeliveryTaskSchedulerTest {
 
         ReflectionTestUtils.invokeMethod(scheduler, "executeTask", task);
 
-        String workerId = (String) ReflectionTestUtils.getField(scheduler, "workerId");
+        String workerId = "fixture-lease";
         verify(deliveryTaskService).deferBuyerVerification(21L, workerId, reason);
         verify(deliveryTaskService, never()).retryOrFail(eq(21L), eq(workerId), any(String.class));
         verify(renewal).cancel(false);
@@ -176,6 +178,7 @@ class DeliveryTaskSchedulerTest {
         ReflectionTestUtils.setField(scheduler, "leaseSeconds", 120);
 
         XianyuGoodsOrder task = new XianyuGoodsOrder();
+        task.setLeaseOwner("fixture-lease");
         task.setId(22L);
         task.setXianyuAccountId(7L);
         task.setXyGoodsId("goods-1");
@@ -231,6 +234,7 @@ class DeliveryTaskSchedulerTest {
         account.setId(7L);
         account.setStatus(1);
         when(accountMapper.selectList(any())).thenReturn(java.util.List.of(account));
+        when(accountMapper.selectById(account.getId())).thenReturn(account);
         when(webSocketService.isConnected(7L)).thenReturn(true);
 
         ReflectionTestUtils.invokeMethod(scheduler, "discoverOrders");
@@ -264,6 +268,7 @@ class DeliveryTaskSchedulerTest {
         java.util.List<java.util.Map<String, Object>> pending =
                 java.util.List.of(java.util.Map.of("orderId", "order-8"));
         when(accountMapper.selectList(any())).thenReturn(java.util.List.of(account));
+        when(accountMapper.selectById(account.getId())).thenReturn(account);
         when(webSocketService.isConnected(8L)).thenReturn(false);
         when(orderService.queryPendingOrders(8L)).thenReturn(pending);
 

@@ -29,6 +29,23 @@ import static org.mockito.Mockito.when;
 class WebSocketTokenServiceImplRenewalTest {
 
     @Test
+    void productDetailVerificationPausesOnlyItsOwnerAndRecordsTheActualSource() {
+        var service = new WebSocketTokenServiceImpl();
+        var sockets = mock(WebSocketService.class);
+        var events = new ConnectionIncidents();
+        ReflectionTestUtils.setField(service, "connectionIncidents", events);
+        ReflectionTestUtils.setField(service, "xianyuAccountMapper", mock(XianyuAccountMapper.class));
+        ReflectionTestUtils.setField(service, "webSocketService", sockets);
+        service.pauseForItemDetailVerification(1L, null);
+        assertEquals(ConnectionIncidents.Stage.ITEM_DETAIL, events.get(1L).stage());
+        assertEquals(ConnectionIncidents.Reason.VERIFICATION_REQUIRED, events.get(1L).reason());
+        assertTrue(service.isCaptchaPending(1L));
+        org.junit.jupiter.api.Assertions.assertFalse(service.isCaptchaPending(2L));
+        verify(sockets).stopWebSocket(1L);
+        org.mockito.Mockito.verifyNoMoreInteractions(sockets);
+    }
+
+    @Test
     void newVerificationEpisodeWithoutUrlIsAutomaticallyRecordedOnce(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
         var service = new WebSocketTokenServiceImpl();

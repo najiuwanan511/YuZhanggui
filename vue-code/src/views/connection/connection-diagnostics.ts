@@ -47,6 +47,8 @@ export const failureStages = {
   COOKIE_RENEWAL: 'Cookie 续期',
   TOKEN_REFRESH: '消息 Token 获取',
   RECONNECT: '消息连接',
+  ITEM_DETAIL: '商品详情同步',
+  PLATFORM_API: '平台业务接口',
 } as const
 
 export const failureReasons = {

@@ -47,6 +47,22 @@ class WebSocketServiceImplAcknowledgementTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void deliveryUsesStrictReceiptsOnlyForTheSelectedAccount() {
+        var service = new WebSocketServiceImpl();
+        var client = mock(XianyuWebSocketClient.class);
+        var clients = (Map<Long, XianyuWebSocketClient>) ReflectionTestUtils.getField(service, "webSocketClients");
+        clients.put(7L, client);
+        when(client.isConnected()).thenReturn(true);
+        when(client.sendMessageWithResult("c", "buyer", "fixture", 10, true)).thenReturn(true);
+        assertTrue(service.sendDeliveryMessage(7L, "c", "buyer", "fixture"));
+        assertFalse(service.sendDeliveryMessage(8L, "c", "buyer", "fixture"));
+        assertFalse(service.sendDeliveryImage(7L, "c", "buyer", "fixture", 10, 10));
+        verify(client).sendImageMessageWithResult("c", "buyer", "fixture", 10, 10, 10, true);
+        verify(client).sendMessageWithResult("c", "buyer", "fixture", 10, true);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void manualSendPassesShorterAcknowledgementTimeoutToClient() {
         XianyuWebSocketClient client = mock(XianyuWebSocketClient.class);
         when(client.isConnected()).thenReturn(true);

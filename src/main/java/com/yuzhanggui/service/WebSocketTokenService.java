@@ -51,6 +51,9 @@ public interface WebSocketTokenService {
     /** Pause every automatic platform request for an account until credentials are updated. */
     void pauseForVerification(Long accountId, String captchaUrl, String reason);
 
+    /** Keep item sync diagnostics distinct from scheduled token renewal. */
+    void pauseForItemDetailVerification(Long accountId, String captchaUrl);
+
     /** Returns the latest platform verification URL for this account. */
     String getCaptchaUrl(Long accountId);
 
